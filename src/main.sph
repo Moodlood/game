@@ -37,11 +37,12 @@ extern "C" fn QueryPerformanceCounter(lpPerformanceCount: *i64): i32;
 extern "C" fn QueryPerformanceFrequency(lpFrequency: *i64): i32;
 extern "C" fn Sleep(dwMilliseconds: i32): void;
 extern "C" fn AttachConsole(pid: i32): i32;
+extern "C" fn sph_mem_dump_leaks(): void;
 
 fn main(): i32 {
     AttachConsole(-1);
     println("=================================================================");
-    println("      SantientPHP (SPH) - Native GUI & 2D Game Engine v1.0       ");
+    println("    SantientPHP (SPH 0.2.2) - Native GUI & 2D Game Engine v1.0   ");
     println("=================================================================");
 
     // 1. Hardware SIMD Feature Diagnostics
@@ -120,104 +121,111 @@ fn main(): i32 {
             running = false;
         }
 
-        // B. Calculate High-Precision Delta Time
-        mut cur_counter: i64 = 0 as i64;
-        unsafe {
-            QueryPerformanceCounter(&cur_counter);
-        }
-        let elapsed_ticks: i64 = cur_counter - prev_counter;
-        prev_counter = cur_counter;
+        if (running) {
+            // B. Calculate High-Precision Delta Time
+            mut cur_counter: i64 = 0 as i64;
+            unsafe {
+                QueryPerformanceCounter(&cur_counter);
+            }
+            let elapsed_ticks: i64 = cur_counter - prev_counter;
+            prev_counter = cur_counter;
 
-        mut dt: f32 = ((elapsed_ticks as f32) / (perf_freq as f32));
-        if (dt > (0.05 as f32)) {
-            dt = 0.05 as f32;
-        }
-        frame_time_ms = dt * (1000.0 as f32);
+            mut dt: f32 = ((elapsed_ticks as f32) / (perf_freq as f32));
+            if (dt > (0.05 as f32)) {
+                dt = 0.05 as f32;
+            }
+            frame_time_ms = dt * (1000.0 as f32);
 
-        fps_accum = fps_accum + 1;
-        fps_timer = fps_timer + dt;
-        if (fps_timer >= (1.0 as f32)) {
-            current_fps = fps_accum;
-            fps_accum = 0;
-            fps_timer = fps_timer - (1.0 as f32);
-        }
+            fps_accum = fps_accum + 1;
+            fps_timer = fps_timer + dt;
+            if (fps_timer >= (1.0 as f32)) {
+                current_fps = fps_accum;
+                fps_accum = 0;
+                fps_timer = fps_timer - (1.0 as f32);
+            }
 
-        // C. Poll Input State
-        let input: InputState = input_poll(window, canvas, prev_input);
+            // C. Poll Input State
+            let input: InputState = input_poll(window, canvas, prev_input);
 
-        // D. Toggle Borderless Fullscreen (F11)
-        if (input.fullscreen_toggle_pressed && (!prev_input.fullscreen_toggle_pressed)) {
-            engine_window_toggle_fullscreen(window);
-        }
+            // D. Toggle Borderless Fullscreen (F11)
+            if (input.fullscreen_toggle_pressed && (!prev_input.fullscreen_toggle_pressed)) {
+                engine_window_toggle_fullscreen(window);
+            }
 
-        // E. Mode Toggle: Switch between Gameplay and Level Editor (TAB / E)
-        if (input.editor_toggle_pressed && (!prev_input.editor_toggle_pressed)) {
+            // E. Mode Toggle: Switch between Gameplay and Level Editor (TAB / E)
+            if (input.editor_toggle_pressed && (!prev_input.editor_toggle_pressed)) {
+                if (scene_mgr.current_scene == scene_id_editor()) {
+                    scene_mgr = scene_set(scene_mgr, scene_id_gameplay());
+                } else {
+                    scene_mgr = scene_set(scene_mgr, scene_id_editor());
+                }
+            }
+
+            // F. Reset / Restart Current Level
+            if (input.reset_pressed && (!prev_input.reset_pressed)) {
+                platformer_game_destroy(game);
+                game = platformer_game_create(scene_mgr.current_level_index, level_map);
+                scene_mgr.current_scene = scene_id_gameplay();
+            }
+
+            // G. Handle Next Level on Stage Clear
+            if (game.is_level_cleared && input_is_raw_key_down(key_code_enter())) {
+                let prev_score: i32 = game.score;
+                let prev_coins: i32 = game.coins;
+                let prev_hp: i32 = game.player.health;
+                scene_mgr = scene_next_level(scene_mgr);
+                platformer_game_destroy(game);
+                game = platformer_game_create(scene_mgr.current_level_index, level_map);
+                game.score = prev_score;
+                game.coins = prev_coins;
+                game.player.health = prev_hp;
+            }
+
+            // H. Update & Render Active Scene
             if (scene_mgr.current_scene == scene_id_editor()) {
-                scene_mgr = scene_set(scene_mgr, scene_id_gameplay());
+                editor = level_editor_update(editor, level_map, input, dt);
+                if (editor.request_playtest) {
+                    // F5: Playtest from Cursor
+                    game.player.pos_x = editor.playtest_x;
+                    game.player.pos_y = editor.playtest_y;
+                    game.player.vel_x = 0.0 as f32;
+                    game.player.vel_y = 0.0 as f32;
+                    scene_mgr = scene_set(scene_mgr, scene_id_gameplay());
+                }
+                platformer_game_render(canvas, atlas, game, level_map, current_fps, frame_time_ms);
+                level_editor_render(canvas, editor, level_map);
+            } else if (scene_mgr.current_scene == scene_id_victory()) {
+                canvas_engine_clear(canvas, color_to_u32(ColorRGBA { r: 15, g: 30, b: 50, a: 255 }));
+                canvas_engine_draw_text(canvas, 180, 160, "CONGRATULATIONS!", color_yellow(), 2);
+                canvas_engine_draw_text(canvas, 160, 210, "YOU CONQUERED ALL LEVELS!", color_white(), 1);
+                canvas_engine_draw_text(canvas, 190, 250, "FINAL SCORE: " + i32_to_string(game.score), color_cyan(), 2);
+                canvas_engine_draw_text(canvas, 200, 310, "PRESS [R] TO PLAY AGAIN", color_light_gray(), 1);
             } else {
-                scene_mgr = scene_set(scene_mgr, scene_id_editor());
+                // Gameplay Scene
+                game = platformer_game_update(game, level_map, input, dt);
+                platformer_game_render(canvas, atlas, game, level_map, current_fps, frame_time_ms);
             }
+
+            // I. Blit Framebuffer to Native Window Screen
+            canvas_engine_present(canvas);
+
+            prev_input = input;
+
+            // Yield CPU briefly (1ms sleep) to maintain smooth 60 FPS without high CPU load
+            Sleep(1);
         }
-
-        // F. Reset / Restart Current Level
-        if (input.reset_pressed && (!prev_input.reset_pressed)) {
-            game = platformer_game_create(scene_mgr.current_level_index, level_map);
-            scene_mgr.current_scene = scene_id_gameplay();
-        }
-
-        // G. Handle Next Level on Stage Clear
-        if (game.is_level_cleared && input_is_raw_key_down(key_code_enter())) {
-            let prev_score: i32 = game.score;
-            let prev_coins: i32 = game.coins;
-            let prev_hp: i32 = game.player.health;
-            scene_mgr = scene_next_level(scene_mgr);
-            game = platformer_game_create(scene_mgr.current_level_index, level_map);
-            game.score = prev_score;
-            game.coins = prev_coins;
-            game.player.health = prev_hp;
-        }
-
-        // H. Update & Render Active Scene
-        if (scene_mgr.current_scene == scene_id_editor()) {
-            editor = level_editor_update(editor, level_map, input, dt);
-            if (editor.request_playtest) {
-                // F5: Playtest from Cursor
-                game.player.pos_x = editor.playtest_x;
-                game.player.pos_y = editor.playtest_y;
-                game.player.vel_x = 0.0 as f32;
-                game.player.vel_y = 0.0 as f32;
-                scene_mgr = scene_set(scene_mgr, scene_id_gameplay());
-            }
-            platformer_game_render(canvas, atlas, game, level_map, current_fps, frame_time_ms);
-            level_editor_render(canvas, editor, level_map);
-        } else if (scene_mgr.current_scene == scene_id_victory()) {
-            canvas_engine_clear(canvas, color_to_u32(ColorRGBA { r: 15, g: 30, b: 50, a: 255 }));
-            canvas_engine_draw_text(canvas, 180, 160, "CONGRATULATIONS!", color_yellow(), 2);
-            canvas_engine_draw_text(canvas, 160, 210, "YOU CONQUERED ALL LEVELS!", color_white(), 1);
-            canvas_engine_draw_text(canvas, 190, 250, "FINAL SCORE: " + i32_to_string(game.score), color_cyan(), 2);
-            canvas_engine_draw_text(canvas, 200, 310, "PRESS [R] TO PLAY AGAIN", color_light_gray(), 1);
-        } else {
-            // Gameplay Scene
-            game = platformer_game_update(game, level_map, input, dt);
-            platformer_game_render(canvas, atlas, game, level_map, current_fps, frame_time_ms);
-        }
-
-        // I. Blit Framebuffer to Native Window Screen
-        canvas_engine_present(canvas);
-
-        prev_input = input;
-
-        // Yield CPU briefly (1ms sleep) to maintain smooth 60 FPS without high CPU load
-        Sleep(1);
     }
 
     // 8. Clean Shutdown
     println("[OK] Shutting down game engine...");
     audio_shutdown();
+    platformer_game_destroy(game);
+    level_editor_destroy(editor);
     level_map_destroy(level_map);
     texture_destroy(atlas);
     canvas_engine_destroy(canvas);
     engine_window_close(window);
+    sph_mem_dump_leaks();
     println("Engine exited cleanly.");
     return 0;
 }

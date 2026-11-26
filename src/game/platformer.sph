@@ -53,6 +53,7 @@ struct PlatformerGame {
     checkpoint_x: f32,
     checkpoint_y: f32,
     spatial_grid: SpatialGrid,
+    light_buf: *void,
     torch_timer: f32,
     boss_music_started: bool,
     level_title: string,
@@ -122,6 +123,7 @@ fn platformer_game_create(level_idx: i32, map: LevelMap): PlatformerGame {
     };
 
     let grid = spatial_grid_create(640, 480);
+    let l_buf: *void = sph_alloc((6 as i64) * (28 as i64));
 
     return PlatformerGame {
         player: ply,
@@ -153,12 +155,20 @@ fn platformer_game_create(level_idx: i32, map: LevelMap): PlatformerGame {
         checkpoint_x: chk_x,
         checkpoint_y: chk_y,
         spatial_grid: grid,
+        light_buf: l_buf,
         torch_timer: 0.0 as f32,
         boss_music_started: false,
         level_title: info.title,
         biome: info.biome,
         has_lighting: info.has_lighting,
     };
+}
+
+fn platformer_game_destroy(game: PlatformerGame): void {
+    spatial_grid_destroy(game.spatial_grid);
+    unsafe {
+        sph_free(game.light_buf);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -962,11 +972,14 @@ fn platformer_game_render(ce: CanvasEngine, atlas: Texture, game: PlatformerGame
     let p_arr9 = game.p9; if (p_arr9.active) { canvas_engine_fill_circle(ce, p_arr9.pos_x as i32, p_arr9.pos_y as i32, 2, p_arr9.color); }
     let p_arr10 = game.p10; if (p_arr10.active) { canvas_engine_fill_circle(ce, p_arr10.pos_x as i32, p_arr10.pos_y as i32, 2, p_arr10.color); }
     let p_arr11 = game.p11; if (p_arr11.active) { canvas_engine_fill_circle(ce, p_arr11.pos_x as i32, p_arr11.pos_y as i32, 2, p_arr11.color); }
+    let p_arr12 = game.p12; if (p_arr12.active) { canvas_engine_fill_circle(ce, p_arr12.pos_x as i32, p_arr12.pos_y as i32, 2, p_arr12.color); }
+    let p_arr13 = game.p13; if (p_arr13.active) { canvas_engine_fill_circle(ce, p_arr13.pos_x as i32, p_arr13.pos_y as i32, 2, p_arr13.color); }
+    let p_arr14 = game.p14; if (p_arr14.active) { canvas_engine_fill_circle(ce, p_arr14.pos_x as i32, p_arr14.pos_y as i32, 2, p_arr14.color); }
+    let p_arr15 = game.p15; if (p_arr15.active) { canvas_engine_fill_circle(ce, p_arr15.pos_x as i32, p_arr15.pos_y as i32, 2, p_arr15.color); }
 
     // 7. SIMD-Accelerated 2D Dynamic Lighting Pass
     if (game.has_lighting) {
-        let light_bytes: i64 = (6 as i64) * (28 as i64); // 6 lights * 7 floats * 4 bytes
-        let mem: *void = malloc(light_bytes);
+        let mem: *void = game.light_buf;
         unsafe {
             let lptr: *f32 = mem as *f32;
             // Light 0: Player Lantern
@@ -989,7 +1002,6 @@ fn platformer_game_render(ce: CanvasEngine, atlas: Texture, game: PlatformerGame
             *((lptr as i64 + l1_offset + (24 as i64)) as *f32) = 0.9 as f32;
 
             canvas_engine_apply_lighting(ce, mem, 2, 0.18 as f32, 0.20 as f32, 0.28 as f32);
-            free(mem);
         }
     }
 

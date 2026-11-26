@@ -29,12 +29,25 @@ if (-not $sphcPath) {
     exit 1
 }
 
-$env:SPH_HOME = "C:\Users\waula\OneDrive\Desktop\santientphp"
+if (-not $env:SPH_HOME) {
+    $resolvedDir = Split-Path -Parent $sphcPath
+    $parentDir = Split-Path -Parent $resolvedDir
+    if ((Split-Path -Leaf $parentDir) -eq "build") {
+        $env:SPH_HOME = Split-Path -Parent $parentDir
+    } else {
+        $env:SPH_HOME = $parentDir
+    }
+}
+
+$sphcVersionLine = (& $sphcPath --version 2>&1 | Select-Object -First 1)
+if ($sphcVersionLine) {
+    Write-Host "[INFO] Using $sphcVersionLine" -ForegroundColor DarkCyan
+}
 
 if ($Clean) {
     Write-Host "[CLEAN] Purging build artifacts..." -ForegroundColor Yellow
-    Remove-Item "bin" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item "*.s", "*.exe" -Force -ErrorAction SilentlyContinue
+    Remove-Item "bin\game.exe" -Force -ErrorAction SilentlyContinue
+    Remove-Item "*.s", "*.exe", "*.o", "*.res" -Force -ErrorAction SilentlyContinue
     Write-Host "[OK] Clean complete." -ForegroundColor Green
     if (-not $Run -and -not $CheckOnly) { exit 0 }
 }

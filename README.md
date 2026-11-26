@@ -3,7 +3,7 @@
 <p align="center">
   <img src="assets/icon.png" width="180" height="180" alt="Bigfoot Game Engine Icon" />
   <br />
-  <strong>A lightweight, high-performance 2D game engine built entirely in SantientPHP (SPH 0.1)</strong>
+  <strong>A lightweight, high-performance 2D game engine built entirely in SantientPHP (SPH 0.2.2)</strong>
   <br />
   <em>Zero external runtime dependencies &bull; 60 FPS locked &bull; Native Win32 &bull; 128-bit SIMD Vector Acceleration</em>
 </p>
@@ -12,9 +12,9 @@
 
 ## Overview
 
-The **SantientPHP Game Engine** is a native, hardware-accelerated 2D platforming and level-creation framework built from the ground up to showcase the systems programming and GUI capabilities of **SantientPHP (SPH 0.1)**. 
+The **SantientPHP Game Engine** is a native, hardware-accelerated 2D platforming and level-creation framework built from the ground up to showcase the systems programming and GUI capabilities of **SantientPHP (v0.2.2)**. 
 
-The engine compiles to a single, standalone Windows native executable (`bin/game.exe`, ~496 KB) with an embedded application icon and **zero third-party DLL dependencies** (linking only standard Windows system libraries `kernel32`, `user32`, `gdi32`, `winmm`, and `opengl32`).
+The engine compiles to a single, standalone Windows native executable (`bin/game.exe`, ~533 KB) with an embedded application icon and **zero third-party DLL dependencies** (linking only standard Windows system libraries `kernel32`, `user32`, `gdi32`, `winmm`, and `opengl32`).
 
 ---
 
@@ -99,11 +99,14 @@ game/
 │   ├── icon.ico               # Multi-resolution native Windows application icon (16x16 to 256x256)
 │   └── icon.png               # High-resolution 256x256 master icon
 ├── bin/
-│   └── game.exe               # Compiled standalone native executable with embedded icon (~496 KB)
+│   └── game.exe               # Compiled standalone native executable with embedded icon (~533 KB)
 ├── lib/
-│   ├── libsph_gui.a           # Precompiled native GUI runtime library
-│   ├── libsph_runtime.a       # Aggregate SantientPHP runtime library
-│   └── libsph_core.a          # Core runtime static library
+│   ├── libsph_async.a         # Cooperative async/fiber runtime archive (v0.2.2)
+│   ├── libsph_compat.a        # PHP compatibility runtime archive (v0.2.2)
+│   ├── libsph_core.a          # Core runtime static library (5-tier slab & strings, v0.2.2)
+│   ├── libsph_gui.a           # Precompiled native GUI & audio runtime library (v0.2.2)
+│   ├── libsph_net.a           # Modular networking runtime archive (v0.2.2)
+│   └── libsph_runtime.a       # Aggregate SantientPHP runtime library (v0.2.2)
 ├── src/
 │   ├── engine/
 │   │   ├── types.sph          # Primitives, Generics (Pair<T, U>), Vec2f, Rect, Color, String helpers
@@ -135,7 +138,7 @@ game/
 ## Build & Run
 
 ### Prerequisites
-- **SantientPHP Compiler (`sphc`)**: SPH 0.1 compiler with Native GUI Subsystem support.
+- **SantientPHP Compiler (`sphc`)**: SPH v0.2.2 compiler with Native GUI Subsystem support.
 - **MinGW-w64 GCC**: GCC 14+ / 15+ toolchain (provides Win32, GDI, and OpenGL libraries).
 
 ### Using the Build Script (`build.ps1`)
@@ -163,7 +166,8 @@ sphc build src/main.sph --gui -O3 -o bin/game.exe
 - **128-bit SIMD Vector Acceleration**: Hardware SSE/AVX CPU feature detection (`Simd::has_sse()`, `Simd::has_avx()`), vector types (`f32x4`, `i32x4`), Euler step vectors, distance squared, bounding box clamp, and SSE2-accelerated canvas memset/blit/lighting.
 - **Hardware OpenGL**: Context creation (`sph_gl_context_create`), double buffer swapping (`sph_gl_swap_buffers`), orthographic matrix projection (`glOrtho`), and hardware viewport management.
 - **Native GUI Subsystem**: Win32 window creation, non-blocking message pump (`sph_gui_pump_events`), and native system dialogs (`sph_gui_messagebox`).
-- **Memory Management & Pointers**: Manual allocation and deallocation (`sph_alloc`, `sph_free`), raw pointers (`*void`, `*i32`, `*i64`), `unsafe` blocks, and SantientPHP's borrow checker.
+- **Memory Management & Pointers**: Manual allocation and deallocation (`sph_alloc`, `sph_free`) backed by SantientPHP v0.2.2's 5-tier slab allocator and leak detector (`sph_mem_dump_leaks`), raw pointers (`*void`, `*i32`, `*i64`), `unsafe` blocks, and SantientPHP's borrow checker.
+- **Selective Modular Runtime & `-O3` Codegen**: Linked against modular `libsph_core.a` + `libsph_gui.a` with dead-section stripping (`--gc-sections`), SSA register allocation, loop strength reduction, and `-O3` loop unrolling.
 - **Value Structs & Generics**: Strongly typed structs for vectors, geometry, entity components, animations, and game state. Generic container instantiation (`Pair<T, U>`).
 - **Event Loops**: Rock-solid 60 FPS non-blocking game loop with microsecond-accurate delta time calculation via Win32 `QueryPerformanceCounter`.
 

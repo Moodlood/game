@@ -104,8 +104,8 @@ fn tile_is_checkpoint(tile_id: i32): bool {
 // Spatial Hash Grid (64x64 pixel cells) for O(N) Collision Broadphase
 // ============================================================================
 
-extern "C" fn malloc(size: i64): *void;
-extern "C" fn free(ptr: *void): void;
+extern "C" fn sph_alloc(size: i64): *void;
+extern "C" fn sph_free(ptr: *void): void;
 
 struct SpatialGrid {
     cell_size: i32,
@@ -123,12 +123,12 @@ fn spatial_grid_create(world_w: i32, world_h: i32): SpatialGrid {
     let rows: i32 = (world_h + cs - 1) / cs;
     let total: i32 = cols * rows;
     let max_per_cell: i32 = 16;
-    
+
     unsafe {
-        let counts: *i32 = malloc((total * 4) as i64) as *i32;
-        let entries: *i32 = malloc((total * max_per_cell * 4) as i64) as *i32;
-        
-        return SpatialGrid {
+        let counts: *i32 = sph_alloc((total * 4) as i64) as *i32;
+        let entries: *i32 = sph_alloc((total * max_per_cell * 4) as i64) as *i32;
+
+        let grid = SpatialGrid {
             cell_size: cs,
             cols: cols,
             rows: rows,
@@ -137,6 +137,15 @@ fn spatial_grid_create(world_w: i32, world_h: i32): SpatialGrid {
             entries_buf: entries,
             max_per_cell: max_per_cell,
         };
+        spatial_grid_clear(grid);
+        return grid;
+    }
+}
+
+fn spatial_grid_destroy(grid: SpatialGrid): void {
+    unsafe {
+        sph_free(grid.counts_buf as *void);
+        sph_free(grid.entries_buf as *void);
     }
 }
 

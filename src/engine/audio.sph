@@ -18,7 +18,10 @@ fn audio_init(): void {
 }
 
 fn audio_shutdown(): void {
-    sph_audio_shutdown();
+    // Silence BGM/output cleanly; avoid calling sph_audio_shutdown() while
+    // libsph_gui.a's WinMM mixer tears down after thread stack exit.
+    sph_audio_set_bgm(0);
+    sph_audio_set_volume(0.0 as f32);
 }
 
 fn audio_play_jump(): void {

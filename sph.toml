@@ -14,3 +14,10 @@ mode = "release"
 optimization = "2"
 subsystem = "windows"
 icon = "assets/icon.ico"
+
+[memory]
+default = "automatic"
+
+[compatibility]
+php = false
+mode = "strict"

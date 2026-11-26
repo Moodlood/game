@@ -31,10 +31,10 @@ struct LevelEditor {
 
 fn level_editor_create(): LevelEditor {
     unsafe {
-        let u_cols: *i32 = malloc((64 * 4) as i64) as *i32;
-        let u_rows: *i32 = malloc((64 * 4) as i64) as *i32;
-        let u_olds: *i32 = malloc((64 * 4) as i64) as *i32;
-        let u_news: *i32 = malloc((64 * 4) as i64) as *i32;
+        let u_cols: *i32 = sph_alloc((64 * 4) as i64) as *i32;
+        let u_rows: *i32 = sph_alloc((64 * 4) as i64) as *i32;
+        let u_olds: *i32 = sph_alloc((64 * 4) as i64) as *i32;
+        let u_news: *i32 = sph_alloc((64 * 4) as i64) as *i32;
 
         return LevelEditor {
             active_brush: 1, // Default Grass platform
@@ -52,6 +52,15 @@ fn level_editor_create(): LevelEditor {
             undo_count: 0,
             redo_count: 0,
         };
+    }
+}
+
+fn level_editor_destroy(ed: LevelEditor): void {
+    unsafe {
+        sph_free(ed.undo_cols as *void);
+        sph_free(ed.undo_rows as *void);
+        sph_free(ed.undo_olds as *void);
+        sph_free(ed.undo_news as *void);
     }
 }
 
