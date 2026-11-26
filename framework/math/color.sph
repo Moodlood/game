@@ -1,0 +1,126 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Color Representations & Blending Helpers
+// ============================================================================
+
+import "scalar.sph";
+
+struct SpColor {
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+}
+
+struct SpColorF {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+fn sp_color(r: i32, g: i32, b: i32, a: i32): SpColor {
+    return SpColor {
+        r: sp_clamp_i32(r, 0, 255),
+        g: sp_clamp_i32(g, 0, 255),
+        b: sp_clamp_i32(b, 0, 255),
+        a: sp_clamp_i32(a, 0, 255),
+    };
+}
+
+fn sp_color_rgb(r: i32, g: i32, b: i32): SpColor {
+    return sp_color(r, g, b, 255);
+}
+
+fn sp_colorf(r: f32, g: f32, b: f32, a: f32): SpColorF {
+    return SpColorF {
+        r: sp_clamp01(r),
+        g: sp_clamp01(g),
+        b: sp_clamp01(b),
+        a: sp_clamp01(a),
+    };
+}
+
+// Top-down Windows 32-bit DIB format: 0xAARRGGBB
+fn sp_color_to_u32(c: SpColor): i32 {
+    let a_part: i32 = (c.a & 255) << 24;
+    let r_part: i32 = (c.r & 255) << 16;
+    let g_part: i32 = (c.g & 255) << 8;
+    let b_part: i32 = c.b & 255;
+    return a_part | r_part | g_part | b_part;
+}
+
+fn sp_u32_to_color(u: i32): SpColor {
+    return SpColor {
+        r: (u >> 16) & 255,
+        g: (u >> 8) & 255,
+        b: u & 255,
+        a: (u >> 24) & 255,
+    };
+}
+
+fn sp_color_to_f(c: SpColor): SpColorF {
+    let inv: f32 = (1.0 as f32) / (255.0 as f32);
+    return SpColorF {
+        r: (c.r as f32) * inv,
+        g: (c.g as f32) * inv,
+        b: (c.b as f32) * inv,
+        a: (c.a as f32) * inv,
+    };
+}
+
+fn sp_colorf_to_color(c: SpColorF): SpColor {
+    return sp_color(
+        (c.r * (255.0 as f32)) as i32,
+        (c.g * (255.0 as f32)) as i32,
+        (c.b * (255.0 as f32)) as i32,
+        (c.a * (255.0 as f32)) as i32
+    );
+}
+
+fn sp_color_lerp(a: SpColor, b: SpColor, t: f32): SpColor {
+    let ct: f32 = sp_clamp01(t);
+    return SpColor {
+        r: sp_lerp(a.r as f32, b.r as f32, ct) as i32,
+        g: sp_lerp(a.g as f32, b.g as f32, ct) as i32,
+        b: sp_lerp(a.b as f32, b.b as f32, ct) as i32,
+        a: sp_lerp(a.a as f32, b.a as f32, ct) as i32,
+    };
+}
+
+fn sp_color_with_alpha(u32_col: i32, alpha: i32): i32 {
+    let c: SpColor = sp_u32_to_color(u32_col);
+    return sp_color_to_u32(sp_color(c.r, c.g, c.b, alpha));
+}
+
+fn sp_color_multiply(a: SpColor, b: SpColor): SpColor {
+    return SpColor {
+        r: (a.r * b.r) / 255,
+        g: (a.g * b.g) / 255,
+        b: (a.b * b.b) / 255,
+        a: (a.a * b.a) / 255,
+    };
+}
+
+// 32-bit safe packed ARGB equality (immune to 64-bit sign- vs zero-extension)
+fn sp_color_eq(a: i32, b: i32): bool {
+    return ((a & 16777215) == (b & 16777215)) && (((a >> 24) & 255) == ((b >> 24) & 255));
+}
+
+// Neutral framework palette constants (0xAARRGGBB)
+fn sp_col_transparent(): i32 { return 0; }
+fn sp_col_white(): i32       { return sp_color_to_u32(sp_color_rgb(255, 255, 255)); }
+fn sp_col_black(): i32       { return sp_color_to_u32(sp_color_rgb(0, 0, 0)); }
+fn sp_col_red(): i32         { return sp_color_to_u32(sp_color_rgb(235, 60, 60)); }
+fn sp_col_green(): i32       { return sp_color_to_u32(sp_color_rgb(60, 200, 70)); }
+fn sp_col_blue(): i32        { return sp_color_to_u32(sp_color_rgb(60, 130, 245)); }
+fn sp_col_yellow(): i32      { return sp_color_to_u32(sp_color_rgb(255, 220, 50)); }
+fn sp_col_cyan(): i32        { return sp_color_to_u32(sp_color_rgb(60, 225, 240)); }
+fn sp_col_magenta(): i32     { return sp_color_to_u32(sp_color_rgb(230, 70, 210)); }
+fn sp_col_orange(): i32      { return sp_color_to_u32(sp_color_rgb(250, 140, 30)); }
+fn sp_col_purple(): i32      { return sp_color_to_u32(sp_color_rgb(150, 70, 220)); }
+fn sp_col_dark_gray(): i32   { return sp_color_to_u32(sp_color_rgb(40, 45, 55)); }
+fn sp_col_mid_gray(): i32    { return sp_color_to_u32(sp_color_rgb(90, 95, 110)); }
+fn sp_col_light_gray(): i32  { return sp_color_to_u32(sp_color_rgb(180, 185, 195)); }
+

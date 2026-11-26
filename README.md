@@ -99,37 +99,42 @@ game/
 │   ├── icon.ico               # Multi-resolution native Windows application icon (16x16 to 256x256)
 │   └── icon.png               # High-resolution 256x256 master icon
 ├── bin/
-│   └── game.exe               # Compiled standalone native executable with embedded icon (~533 KB)
-├── lib/
-│   ├── libsph_async.a         # Cooperative async/fiber runtime archive (v0.2.2)
-│   ├── libsph_compat.a        # PHP compatibility runtime archive (v0.2.2)
-│   ├── libsph_core.a          # Core runtime static library (5-tier slab & strings, v0.2.2)
-│   ├── libsph_gui.a           # Precompiled native GUI & audio runtime library (v0.2.2)
-│   ├── libsph_net.a           # Modular networking runtime archive (v0.2.2)
-│   └── libsph_runtime.a       # Aggregate SantientPHP runtime library (v0.2.2)
-├── src/
-│   ├── engine/
-│   │   ├── types.sph          # Primitives, Generics (Pair<T, U>), Vec2f, Rect, Color, String helpers
-│   │   ├── simd_math.sph      # 128-bit SIMD vector acceleration (f32x4, i32x4, SSE/AVX detection)
-│   │   ├── window.sph         # Win32 native window, DPI, client rect, message pump
-│   │   ├── canvas.sph         # 32-bit RGBA SIMD canvas, primitives, 5x7 bitmap font rasterizer
-│   │   ├── gl_render.sph      # Hardware OpenGL 2D pipeline (ortho projection, batch quads)
-│   │   ├── texture.sph        # Procedural sprite atlas generator, memory management, blitter
-│   │   ├── animation.sph      # Frame-based animation clips, state machine, atlas mapping
-│   │   ├── collision.sph      # AABB intersection, spatial hash grid, SIMD batch box testing
-│   │   ├── physics.sph        # Euler kinematics, gravity, drag, platformer controller, particles
-│   │   ├── input.sph          # Direct GetAsyncKeyState polling, key edge detection, mouse coordinates
-│   │   ├── audio.sph          # 4-channel threaded chiptune synth mixer (winmm.dll waveOut)
-│   │   ├── ecs.sph            # Entity-Component-System definitions, FSM AI, archetypes
-│   │   ├── scene.sph          # Scene state machine (Title, Gameplay, Editor, Victory, GameOver)
-│   │   └── editor.sph         # Interactive level editor (auto-tiling, undo/redo, cursor playtest)
-│   ├── game/
-│   │   ├── levels.sph         # Hand-crafted trilogy + Autonomous Procedural Level Generator
-│   │   └── platformer.sph     # Complete 2D platformer gameplay, camera, HUD, parallax background
-│   └── main.sph               # Engine initialization, 60 FPS event loop, telemetry overlay, shutdown
+│   └── game.exe               # Compiled standalone native executable with embedded icon
+├── docs/
+│   ├── ARCHITECTURE_PHASE1.md # Phase One separation, FFI, linker audit & compiler findings
+│   ├── ARCHITECTURE_PHASE2.md # Phase Two ECS, hierarchy, EventBus, SceneManager & .spscene IO
+│   ├── ARCHITECTURE_PHASE3.md # Phase Three unified RenderBackend, Camera2D, Batching, Shaders & Post-FX
+│   └── ARCHITECTURE_PHASE4.md # Phase Four 2D PhysicsWorld, Shapes, SpatialHash, Queries, CCD & Joints
+├── framework/                 # Reusable, game-agnostic SantientPHP 2D Game Framework (v0.3.1)
+│   ├── framework.sph          # Framework umbrella import
+│   ├── core/                  # runtime_ffi, error, fmt (SpFmtBuf), log (SpLogger), config, engine
+│   ├── math/                  # scalar, vec, geom, transform, color, easing, simd + scalar fallbacks
+│   ├── platform/              # win32_ffi, time (SpClock), window (SpWindow), input_raw (SpRawInput)
+│   ├── gfx/                   # backend, renderer, canvas_backend, gl_backend, sprite_batch, camera, texture_manager, shader, lighting, post_fx
+│   ├── physics/               # aabb, spatial_grid, body, shapes, spatial_hash, narrowphase, world, joints, queries
+│   ├── fx/                    # particle
+│   ├── world/                 # tile_grid (SpTileGrid + 4-bit auto-tiling + ASCII I/O)
+│   ├── anim/                  # sprite_anim
+│   ├── audio/                 # audio_legacy compatibility bridge
+│   └── scene/                 # object, ecs, transform_system, events, scene_manager, scene_io
+├── games/bigfoot/             # Bigfoot Platformer (uses framework public APIs cleanly)
+│   ├── main.sph               # BigfootApp implements SpGameApp
+│   ├── tiles.sph              # Game-specific tile semantics & palette
+│   ├── assets.sph             # Procedural atlas & legacy bigfoot.bmp injection
+│   ├── animations.sph         # Clip metadata mapped onto SpAnimState
+│   ├── audio.sph              # Game-specific SFX & BGM cues
+│   ├── entities.sph           # Player, Slimes, Drone, Turret, Sky Knight boss archetypes
+│   ├── triggers.sph           # Story signposts
+│   ├── levels.sph             # Trilogy + PCG + Boss Arena (using SpTileGrid & SpFmtBuf)
+│   ├── editor.sph             # Interactive level editor (Ctrl+Z/Y, F5 playtest, Save/Load)
+│   └── platformer.sph         # Gameplay loop, SIMD SpLightmap pass, zero-leak SpFmtBuf HUD
+├── lib/                       # SantientPHP runtime static libraries (v0.2.2)
+├── scripts/
+│   └── run_tests.ps1          # Automated framework test suite runner
 ├── stdlib/                    # SantientPHP Standard Library modules
-├── build.ps1                  # PowerShell build and automation script
-├── sph.toml                   # Compiler manifest configuration
+├── tests/framework/           # Framework tests (math, core, tile_grid, engine, scene, gfx, physics)
+├── build.ps1                  # PowerShell build, test, and automation script
+├── sph.toml                   # Compiler manifest configuration (v0.3.1)
 └── README.md                  # Comprehensive engine and game documentation
 ```
 
@@ -146,16 +151,19 @@ game/
 # 1. Semantic check only:
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -CheckOnly
 
-# 2. Compile optimized release build with embedded icon:
+# 2. Run automated framework test suite:
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
+
+# 3. Compile release binary with embedded icon:
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Release
 
-# 3. Build and launch game:
+# 4. Build and launch game:
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run
 ```
 
 ### Direct Compiler Command (`sphc`)
 ```powershell
-sphc build src/main.sph --gui -O3 -o bin/game.exe
+sphc build games/bigfoot/main.sph --gui -O0 -o bin/game.exe
 .\bin\game.exe
 ```
 

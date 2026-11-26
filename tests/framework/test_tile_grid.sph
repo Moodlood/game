@@ -1,0 +1,64 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Generic SpTileGrid, 4-bit Auto-Mask & ASCII I/O
+// ============================================================================
+
+import "../../framework/core/runtime_ffi.sph";
+import "../../framework/world/tile_grid.sph";
+
+extern "C" fn remove(path: string): i32;
+
+fn assert_true(cond: bool, msg: string, &fails: i32): void {
+    if (!cond) {
+        println(msg);
+        fails = fails + 1;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    mut g: SpTileGrid = sp_tile_grid_create(8, 6, 16);
+    assert_true(sp_tile_grid_in_bounds(g, 0, 0), "FAIL: (0,0) should be in bounds", fails);
+    assert_true(!sp_tile_grid_in_bounds(g, -1, 0), "FAIL: (-1,0) out of bounds", fails);
+    assert_true(!sp_tile_grid_in_bounds(g, 8, 5), "FAIL: (8,5) out of bounds", fails);
+
+    sp_tile_grid_set(g, 2, 2, 1);
+    sp_tile_grid_set(g, 2, 1, 1); // North
+    sp_tile_grid_set(g, 3, 2, 2); // East
+    sp_tile_grid_set(g, 2, 3, 3); // South
+    sp_tile_grid_set(g, 1, 2, 1); // West
+    sp_tile_grid_set(g, 5, 4, 7);
+
+    assert_true(sp_tile_grid_get(g, 2, 2) == 1, "FAIL: get(2,2) != 1", fails);
+    assert_true(sp_tile_grid_get(g, 5, 4) == 7, "FAIL: get(5,4) != 7", fails);
+
+    // 4-bit mask: N(1) | E(2) | S(4) | W(8) = 15
+    let m_center: i32 = sp_tile_grid_auto_mask_4bit(g, 2, 2, 1, 3);
+    assert_true(m_center == 15, "FAIL: center 4-bit mask != 15", fails);
+    // North tile has South(4) neighbor -> mask 4
+    let m_north: i32 = sp_tile_grid_auto_mask_4bit(g, 2, 1, 1, 3);
+    assert_true(m_north == 4, "FAIL: north 4-bit mask != 4", fails);
+
+    // ASCII save & reload round-trip
+    let tmp_path: string = "test_tile_grid.tmp.dat";
+    assert_true(sp_tile_grid_save_ascii(g, tmp_path), "FAIL: save_ascii failed", fails);
+    sp_tile_grid_clear(g, 0);
+    assert_true(sp_tile_grid_get(g, 2, 2) == 0, "FAIL: clear failed", fails);
+    assert_true(sp_tile_grid_load_ascii(g, tmp_path), "FAIL: load_ascii failed", fails);
+    assert_true(sp_tile_grid_get(g, 2, 2) == 1, "FAIL: round-trip (2,2) != 1", fails);
+    assert_true(sp_tile_grid_get(g, 3, 2) == 2, "FAIL: round-trip (3,2) != 2", fails);
+    assert_true(sp_tile_grid_get(g, 5, 4) == 7, "FAIL: round-trip (5,4) != 7", fails);
+    remove(tmp_path);
+
+    sp_tile_grid_destroy(g);
+    assert_true(sph_alloc_count() == sph_free_count(), "FAIL: tile_grid test leaked heap memory", fails);
+
+    if (fails == 0) {
+        println("PASS: test_tile_grid (all checks passed, zero leaks)");
+        return 0;
+    }
+    return 1;
+}

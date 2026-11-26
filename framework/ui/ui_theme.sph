@@ -1,0 +1,108 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - UI Constants & Theme Styles
+// Defines widget kinds, 9-point + stretch anchors, alignment, layout modes,
+// and theme palettes for screen-space engine-rendered UI.
+// ============================================================================
+
+import "../math/scalar.sph";
+import "../math/color.sph";
+
+// Widget Kinds
+fn sp_ui_panel(): i32     { return 0; }
+fn sp_ui_button(): i32    { return 1; }
+fn sp_ui_label(): i32     { return 2; }
+fn sp_ui_textinput(): i32 { return 3; }
+fn sp_ui_image(): i32     { return 4; }
+fn sp_ui_progress(): i32  { return 5; }
+fn sp_ui_slider(): i32    { return 6; }
+fn sp_ui_checkbox(): i32  { return 7; }
+fn sp_ui_dropdown(): i32  { return 8; }
+fn sp_ui_scroll(): i32    { return 9; }
+fn sp_ui_tooltip(): i32   { return 10; }
+fn sp_ui_hbox(): i32      { return 11; }
+fn sp_ui_vbox(): i32      { return 12; }
+fn sp_ui_grid(): i32      { return 13; }
+
+// Anchors (9-point + stretch)
+fn sp_anchor_tl(): i32      { return 0; }
+fn sp_anchor_tc(): i32      { return 1; }
+fn sp_anchor_tr(): i32      { return 2; }
+fn sp_anchor_ml(): i32      { return 3; }
+fn sp_anchor_mc(): i32      { return 4; }
+fn sp_anchor_mr(): i32      { return 5; }
+fn sp_anchor_bl(): i32      { return 6; }
+fn sp_anchor_bc(): i32      { return 7; }
+fn sp_anchor_br(): i32      { return 8; }
+fn sp_anchor_stretch(): i32 { return 9; }
+
+// Alignment
+fn sp_align_start(): i32  { return 0; }
+fn sp_align_center(): i32 { return 1; }
+fn sp_align_end(): i32    { return 2; }
+
+struct SpUiStyle {
+    bg_color: i32,
+    hover_color: i32,
+    press_color: i32,
+    disabled_color: i32,
+    accent_color: i32,
+    border_color: i32,
+    focus_color: i32,
+    text_color: i32,
+    tooltip_bg: i32,
+    font_scale: i32,
+}
+
+fn sp_ui_fill_theme_dark(s: *SpUiStyle): void {
+    unsafe {
+        (*s).bg_color       = sp_color_to_u32(sp_color(38, 42, 54, 235));
+        (*s).hover_color    = sp_color_to_u32(sp_color(60, 68, 88, 245));
+        (*s).press_color    = sp_color_to_u32(sp_color(28, 32, 42, 255));
+        (*s).disabled_color = sp_color_to_u32(sp_color(45, 45, 48, 160));
+        (*s).accent_color   = sp_color_to_u32(sp_color(72, 160, 248, 255));
+        (*s).border_color   = sp_color_to_u32(sp_color(96, 108, 132, 255));
+        (*s).focus_color    = sp_color_to_u32(sp_color(255, 210, 80, 255));
+        (*s).text_color     = sp_color_to_u32(sp_color(240, 244, 248, 255));
+        (*s).tooltip_bg     = sp_color_to_u32(sp_color(20, 22, 28, 245));
+        (*s).font_scale     = 1;
+    }
+}
+
+fn sp_ui_theme_dark(): SpUiStyle {
+    return SpUiStyle {
+        bg_color:       sp_color_to_u32(sp_color(38, 42, 54, 235)),
+        hover_color:    sp_color_to_u32(sp_color(60, 68, 88, 245)),
+        press_color:    sp_color_to_u32(sp_color(28, 32, 42, 255)),
+        disabled_color: sp_color_to_u32(sp_color(45, 45, 48, 160)),
+        accent_color:   sp_color_to_u32(sp_color(72, 160, 248, 255)),
+        border_color:   sp_color_to_u32(sp_color(96, 108, 132, 255)),
+        focus_color:    sp_color_to_u32(sp_color(255, 210, 80, 255)),
+        text_color:     sp_color_to_u32(sp_color(240, 244, 248, 255)),
+        tooltip_bg:     sp_color_to_u32(sp_color(20, 22, 28, 245)),
+        font_scale:     1,
+    };
+}
+
+fn sp_ui_theme_light(): SpUiStyle {
+    return SpUiStyle {
+        bg_color:       sp_color_to_u32(sp_color(230, 234, 240, 245)),
+        hover_color:    sp_color_to_u32(sp_color(210, 220, 236, 255)),
+        press_color:    sp_color_to_u32(sp_color(185, 200, 220, 255)),
+        disabled_color: sp_color_to_u32(sp_color(200, 200, 204, 180)),
+        accent_color:   sp_color_to_u32(sp_color(40, 120, 220, 255)),
+        border_color:   sp_color_to_u32(sp_color(140, 150, 165, 255)),
+        focus_color:    sp_color_to_u32(sp_color(220, 120, 20, 255)),
+        text_color:     sp_color_to_u32(sp_color(28, 32, 40, 255)),
+        tooltip_bg:     sp_color_to_u32(sp_color(250, 250, 235, 250)),
+        font_scale:     1,
+    };
+}
+
+fn sp_ui_modulate_alpha(argb: i32, alpha01: f32): i32 {
+    let a0: i32 = (argb >> 24) & 255;
+    let a_new: i32 = sp_clamp_i32((sp_max_f32(0.0 as f32, (a0 as f32) * sp_clamp01(alpha01))) as i32, 0, 255);
+    return (argb & 16777215) | (a_new << 24);
+}
+

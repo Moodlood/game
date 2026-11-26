@@ -1,0 +1,134 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Engine Configuration & Validation
+// ============================================================================
+
+import "error.sph";
+import "log.sph";
+
+fn sp_renderer_auto(): i32            { return 0; }
+fn sp_renderer_software_canvas(): i32 { return 1; }
+fn sp_renderer_opengl(): i32          { return 2; }
+
+struct SpEngineConfig {
+    app_title: string,
+    window_width: i32,
+    window_height: i32,
+    render_width: i32,
+    render_height: i32,
+    fullscreen: bool,
+
+    target_fps: i32,
+    fixed_dt: f32,
+    max_frame_dt: f32,
+    vsync: bool,
+
+    renderer: i32,
+
+    audio_enabled: bool,
+    audio_sample_rate: i32,
+    master_volume: f32,
+
+    gravity_x: f32,
+    gravity_y: f32,
+    physics_substeps: i32,
+
+    asset_root: string,
+    debug_mode: bool,
+    perf_monitoring: bool,
+    headless: bool,
+
+    console_log: bool,
+    file_log: bool,
+    log_file_path: string,
+    log_level: i32,
+}
+
+fn sp_config_default(): SpEngineConfig {
+    return SpEngineConfig {
+        app_title: "SantientPHP 2D Application",
+        window_width: 640,
+        window_height: 480,
+        render_width: 640,
+        render_height: 480,
+        fullscreen: false,
+
+        target_fps: 60,
+        fixed_dt: (1.0 as f32) / (60.0 as f32),
+        max_frame_dt: 0.05 as f32,
+        vsync: true,
+
+        renderer: sp_renderer_auto(),
+
+        audio_enabled: true,
+        audio_sample_rate: 44100,
+        master_volume: 1.0 as f32,
+
+        gravity_x: 0.0 as f32,
+        gravity_y: 980.0 as f32,
+        physics_substeps: 1,
+
+        asset_root: "assets",
+        debug_mode: false,
+        perf_monitoring: true,
+        headless: false,
+
+        console_log: true,
+        file_log: false,
+        log_file_path: "engine.log",
+        log_level: sp_log_level_info(),
+    };
+}
+
+fn sp_config_check(cfg: SpEngineConfig, &out_err: SpError): bool {
+    if (sph_string_len(cfg.app_title) <= (0 as i64)) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "app_title must not be empty");
+        return false;
+    }
+    if (cfg.window_width <= 0 || cfg.window_height <= 0) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "window dimensions must be positive");
+        return false;
+    }
+    if (cfg.render_width <= 0 || cfg.render_height <= 0) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "render resolution must be positive");
+        return false;
+    }
+    if (cfg.target_fps < 0 || cfg.target_fps > 1000) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "target_fps must be within [0, 1000]");
+        return false;
+    }
+    if (cfg.fixed_dt <= (0.0 as f32) || cfg.fixed_dt > (0.5 as f32)) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "fixed_dt must be within (0.0, 0.5]");
+        return false;
+    }
+    if (cfg.max_frame_dt <= (0.0 as f32) || cfg.max_frame_dt < cfg.fixed_dt) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "max_frame_dt must be >= fixed_dt and > 0");
+        return false;
+    }
+    if (cfg.audio_sample_rate < 8000 || cfg.audio_sample_rate > 192000) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "audio_sample_rate must be within [8000, 192000]");
+        return false;
+    }
+    if (cfg.master_volume < (0.0 as f32) || cfg.master_volume > (1.0 as f32)) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "master_volume must be within [0.0, 1.0]");
+        return false;
+    }
+    if (cfg.physics_substeps < 1 || cfg.physics_substeps > 32) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "physics_substeps must be within [1, 32]");
+        return false;
+    }
+    if (cfg.file_log && sph_string_len(cfg.log_file_path) <= (0 as i64)) {
+        out_err = sp_error_make(sp_err_invalid_config(), "Config", "log_file_path must not be empty when file_log is true");
+        return false;
+    }
+    return true;
+}
+
+fn sp_config_validate(cfg: SpEngineConfig): Result<bool, SpError> {
+    mut err: SpError = sp_error_make(sp_err_ok(), "Config", "");
+    if (!sp_config_check(cfg, err)) {
+        return Err(err);
+    }
+    return Ok(true);
+}

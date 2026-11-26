@@ -1,0 +1,474 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Central Texture & Atlas Manager
+// Manages RGBA texture slots, filtering/wrapping modes, memory accounting,
+// atlas sub-rectangles, and lazy OpenGL GPU upload/destruction.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+import "texture.sph";
+
+fn sp_tex_filter_nearest(): i32 { return 0; }
+fn sp_tex_filter_linear(): i32  { return 1; }
+
+fn sp_tex_wrap_clamp(): i32     { return 0; }
+fn sp_tex_wrap_repeat(): i32    { return 1; }
+
+struct SpAtlasRegion {
+    texture_id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pivot_x: f32,
+    pivot_y: f32,
+}
+
+struct SpTextureEntry {
+    id: i32,
+    used: bool,
+    owns_pixels: bool,
+    width: i32,
+    height: i32,
+    filter: i32,
+    wrap: i32,
+    pixels: *i32,
+    gl_pixels: *i32,    // RGBA8 byte-order staging buffer for OpenGL upload
+    gl_tex_id: i32,
+    gl_dirty: bool,
+    byte_size: i64,
+}
+
+struct SpTextureManager {
+    capacity: i32,
+    count: i32,
+    total_bytes: i64,
+    next_id: i32,
+    entries: *SpTextureEntry,
+}
+
+fn sp_atlas_region(tex_id: i32, x: i32, y: i32, w: i32, h: i32, px: f32, py: f32): SpAtlasRegion {
+    return SpAtlasRegion {
+        texture_id: tex_id, x: x, y: y, w: w, h: h, pivot_x: px, pivot_y: py,
+    };
+}
+
+fn sp_tex_mgr_create(capacity: i32): SpTextureManager {
+    mut cap: i32 = capacity;
+    if (cap < 16) { cap = 16; }
+    let esz: i64 = sizeof(SpTextureEntry) as i64;
+    unsafe {
+        let mem: *SpTextureEntry = sph_alloc((cap as i64) * esz) as *SpTextureEntry;
+        mut i: i32 = 0;
+        while (i < cap) {
+            let ep: *SpTextureEntry = ((mem as i64) + ((i as i64) * esz)) as *SpTextureEntry;
+            (*ep).id = -1;
+            (*ep).used = false;
+            (*ep).owns_pixels = false;
+            (*ep).width = 0;
+            (*ep).height = 0;
+            (*ep).filter = sp_tex_filter_nearest();
+            (*ep).wrap = sp_tex_wrap_clamp();
+            (*ep).pixels = 0 as *i32;
+            (*ep).gl_pixels = 0 as *i32;
+            (*ep).gl_tex_id = 0;
+            (*ep).gl_dirty = false;
+            (*ep).byte_size = 0 as i64;
+            i = i + 1;
+        }
+        return SpTextureManager {
+            capacity: cap,
+            count: 0,
+            total_bytes: 0 as i64,
+            next_id: 1,
+            entries: mem,
+        };
+    }
+}
+
+fn sp_tex_mgr_entry_free_gl(ep: *SpTextureEntry): void {
+    unsafe {
+        if ((*ep).gl_tex_id > 0) {
+            mut tid: i32 = (*ep).gl_tex_id;
+            glDeleteTextures(1, &tid);
+            (*ep).gl_tex_id = 0;
+        }
+        if (((*ep).gl_pixels as i64) != (0 as i64)) {
+            sph_free((*ep).gl_pixels as *void);
+            (*ep).gl_pixels = 0 as *i32;
+        }
+    }
+}
+
+fn sp_tex_mgr_destroy(&mgr: SpTextureManager): void {
+    unsafe {
+        if ((mgr.entries as i64) == (0 as i64)) { return; }
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        mut i: i32 = 0;
+        while (i < mgr.capacity) {
+            let ep: *SpTextureEntry = ((mgr.entries as i64) + ((i as i64) * esz)) as *SpTextureEntry;
+            if ((*ep).used) {
+                if ((*ep).owns_pixels && (((*ep).pixels as i64) != (0 as i64))) {
+                    sph_free((*ep).pixels as *void);
+                    (*ep).pixels = 0 as *i32;
+                }
+                if (((*ep).gl_pixels as i64) != (0 as i64)) {
+                    sph_free((*ep).gl_pixels as *void);
+                    (*ep).gl_pixels = 0 as *i32;
+                }
+                (*ep).gl_tex_id = 0;
+                (*ep).used = false;
+            }
+            i = i + 1;
+        }
+        sph_free(mgr.entries as *void);
+        mgr.entries = 0 as *SpTextureEntry;
+    }
+    mgr.count = 0;
+    mgr.total_bytes = 0 as i64;
+}
+
+fn sp_tex_mgr_find_free_slot(mgr: SpTextureManager): i32 {
+    unsafe {
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        mut i: i32 = 0;
+        while (i < mgr.capacity) {
+            let ep: *SpTextureEntry = ((mgr.entries as i64) + ((i as i64) * esz)) as *SpTextureEntry;
+            if (!(*ep).used) { return i; }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+fn sp_tex_mgr_get(mgr: SpTextureManager, tex_id: i32): *SpTextureEntry {
+    unsafe {
+        if ((mgr.entries as i64) == (0 as i64) || tex_id <= 0) {
+            return 0 as *SpTextureEntry;
+        }
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        mut i: i32 = 0;
+        while (i < mgr.capacity) {
+            let ep: *SpTextureEntry = ((mgr.entries as i64) + ((i as i64) * esz)) as *SpTextureEntry;
+            if ((*ep).used && (*ep).id == tex_id) {
+                return ep;
+            }
+            i = i + 1;
+        }
+        return 0 as *SpTextureEntry;
+    }
+}
+
+fn sp_tex_mgr_create_rgba(&mgr: SpTextureManager, width: i32, height: i32, filter: i32, wrap: i32): i32 {
+    if (width <= 0 || height <= 0) { return -1; }
+    let slot: i32 = sp_tex_mgr_find_free_slot(mgr);
+    if (slot < 0) { return -1; }
+
+    let bytes: i64 = (width as i64) * (height as i64) * (4 as i64);
+    unsafe {
+        let pix: *i32 = sph_alloc(bytes) as *i32;
+        if ((pix as i64) == (0 as i64)) { return -1; }
+        memset(pix as *void, 0, bytes);
+
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        let ep: *SpTextureEntry = ((mgr.entries as i64) + ((slot as i64) * esz)) as *SpTextureEntry;
+        let tid: i32 = mgr.next_id;
+        mgr.next_id = mgr.next_id + 1;
+
+        (*ep).id = tid;
+        (*ep).used = true;
+        (*ep).owns_pixels = true;
+        (*ep).width = width;
+        (*ep).height = height;
+        (*ep).filter = filter;
+        (*ep).wrap = wrap;
+        (*ep).pixels = pix;
+        (*ep).gl_pixels = 0 as *i32;
+        (*ep).gl_tex_id = 0;
+        (*ep).gl_dirty = true;
+        (*ep).byte_size = bytes;
+
+        mgr.count = mgr.count + 1;
+        mgr.total_bytes = mgr.total_bytes + bytes;
+        return tid;
+    }
+}
+
+// Registers an external SpTexture (borrowed pixel pointer; caller keeps ownership)
+fn sp_tex_mgr_register_external(&mgr: SpTextureManager, tex: SpTexture, filter: i32, wrap: i32): i32 {
+    if (tex.width <= 0 || tex.height <= 0) { return -1; }
+    let slot: i32 = sp_tex_mgr_find_free_slot(mgr);
+    if (slot < 0) { return -1; }
+
+    let bytes: i64 = (tex.width as i64) * (tex.height as i64) * (4 as i64);
+    unsafe {
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        let ep: *SpTextureEntry = ((mgr.entries as i64) + ((slot as i64) * esz)) as *SpTextureEntry;
+        let tid: i32 = mgr.next_id;
+        mgr.next_id = mgr.next_id + 1;
+
+        (*ep).id = tid;
+        (*ep).used = true;
+        (*ep).owns_pixels = false;
+        (*ep).width = tex.width;
+        (*ep).height = tex.height;
+        (*ep).filter = filter;
+        (*ep).wrap = wrap;
+        (*ep).pixels = tex.pixels;
+        (*ep).gl_pixels = 0 as *i32;
+        (*ep).gl_tex_id = 0;
+        (*ep).gl_dirty = true;
+        (*ep).byte_size = bytes;
+
+        mgr.count = mgr.count + 1;
+        mgr.total_bytes = mgr.total_bytes + bytes;
+        return tid;
+    }
+}
+
+fn sp_tex_mgr_release_ptr(mgr: *SpTextureManager, tex_id: i32, release_gl: bool): bool {
+    unsafe {
+        if ((mgr as i64) == (0 as i64)) { return false; }
+        let ep: *SpTextureEntry = sp_tex_mgr_get(*mgr, tex_id);
+        if ((ep as i64) == (0 as i64)) { return false; }
+        if (release_gl) {
+            sp_tex_mgr_entry_free_gl(ep);
+        } else if (((*ep).gl_pixels as i64) != (0 as i64)) {
+            sph_free((*ep).gl_pixels as *void);
+            (*ep).gl_pixels = 0 as *i32;
+        }
+        if ((*ep).owns_pixels && (((*ep).pixels as i64) != (0 as i64))) {
+            sph_free((*ep).pixels as *void);
+            (*ep).pixels = 0 as *i32;
+        }
+        (*mgr).total_bytes = (*mgr).total_bytes - (*ep).byte_size;
+        (*mgr).count = (*mgr).count - 1;
+        (*ep).used = false;
+        (*ep).id = -1;
+        (*ep).byte_size = 0 as i64;
+        return true;
+    }
+}
+
+fn sp_tex_mgr_release(&mgr: SpTextureManager, tex_id: i32, release_gl: bool): bool {
+    return sp_tex_mgr_release_ptr(&mgr, tex_id, release_gl);
+}
+
+fn sp_tex_mgr_set_pixel(mgr: SpTextureManager, tex_id: i32, x: i32, y: i32, argb: i32): void {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) { return; }
+        if (x >= 0 && x < (*ep).width && y >= 0 && y < (*ep).height) {
+            let off: i64 = ((y as i64) * ((*ep).width as i64) + (x as i64)) * (4 as i64);
+            *(((((*ep).pixels) as i64) + off) as *i32) = argb;
+            (*ep).gl_dirty = true;
+        }
+    }
+}
+
+fn sp_tex_mgr_fill(mgr: SpTextureManager, tex_id: i32, argb: i32): void {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) { return; }
+        let total: i32 = (*ep).width * (*ep).height;
+        let cvec = i32x4::splat(argb);
+        mut i: i32 = 0;
+        while ((i + 4) <= total) {
+            let ptr: *i32 = ((((*ep).pixels) as i64) + ((i * 4) as i64)) as *i32;
+            i32x4::store(ptr, cvec);
+            i = i + 4;
+        }
+        while (i < total) {
+            let ptr: *i32 = ((((*ep).pixels) as i64) + ((i * 4) as i64)) as *i32;
+            *ptr = argb;
+            i = i + 1;
+        }
+        (*ep).gl_dirty = true;
+    }
+}
+
+fn sp_tex_mgr_set_sampler(mgr: SpTextureManager, tex_id: i32, filter: i32, wrap: i32): void {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) { return; }
+        (*ep).filter = filter;
+        (*ep).wrap = wrap;
+        (*ep).gl_dirty = true;
+    }
+}
+
+fn sp_tex_mgr_mark_dirty(mgr: SpTextureManager, tex_id: i32): void {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) != (0 as i64)) {
+            (*ep).gl_dirty = true;
+        }
+    }
+}
+
+// Convert 0xAARRGGBB (little-endian BGRA bytes) into OpenGL GL_RGBA (bytes R,G,B,A)
+fn sp_tex_convert_argb_to_gl_rgba(src: *i32, dst: *i32, pixel_count: i32): void {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < pixel_count) {
+            let px: i32 = *(((src as i64) + ((i * 4) as i64)) as *i32);
+            let a: i32 = (px >> 24) & 255;
+            let r: i32 = (px >> 16) & 255;
+            let g: i32 = (px >> 8) & 255;
+            let b: i32 = px & 255;
+            // Little-endian u32 -> bytes [R, G, B, A] = (A<<24) | (B<<16) | (G<<8) | R
+            let gl_px: i32 = (a << 24) | (b << 16) | (g << 8) | r;
+            *(((dst as i64) + ((i * 4) as i64)) as *i32) = gl_px;
+            i = i + 1;
+        }
+    }
+}
+
+// Synchronizes dirty CPU pixel data to an OpenGL texture ID (requires active WGL context)
+fn sp_tex_mgr_sync_gl(mgr: SpTextureManager, tex_id: i32): i32 {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64) || (((*ep).pixels as i64) == (0 as i64))) {
+            return 0;
+        }
+        if ((*ep).gl_tex_id == 0) {
+            mut gid: i32 = 0;
+            glGenTextures(1, &gid);
+            (*ep).gl_tex_id = gid;
+            (*ep).gl_dirty = true;
+        }
+        if ((*ep).gl_dirty && (*ep).gl_tex_id > 0) {
+            let count: i32 = (*ep).width * (*ep).height;
+            let bytes: i64 = (count as i64) * (4 as i64);
+            if (((*ep).gl_pixels as i64) == (0 as i64)) {
+                (*ep).gl_pixels = sph_alloc(bytes) as *i32;
+            }
+            sp_tex_convert_argb_to_gl_rgba((*ep).pixels, (*ep).gl_pixels, count);
+
+            glBindTexture(3553, (*ep).gl_tex_id); // GL_TEXTURE_2D
+            // GL_TEXTURE_MIN_FILTER=10241, GL_TEXTURE_MAG_FILTER=10240, NEAREST=9728, LINEAR=9729
+            mut gl_filt: i32 = 9728;
+            if ((*ep).filter == sp_tex_filter_linear()) { gl_filt = 9729; }
+            glTexParameteri(3553, 10241, gl_filt);
+            glTexParameteri(3553, 10240, gl_filt);
+
+            // GL_TEXTURE_WRAP_S=10242, GL_TEXTURE_WRAP_T=10243, CLAMP=10496, REPEAT=10497
+            mut gl_wrap: i32 = 10496;
+            if ((*ep).wrap == sp_tex_wrap_repeat()) { gl_wrap = 10497; }
+            glTexParameteri(3553, 10242, gl_wrap);
+            glTexParameteri(3553, 10243, gl_wrap);
+
+            // GL_RGBA=6408, GL_UNSIGNED_BYTE=5121
+            glPixelStorei(3317, 4); // GL_UNPACK_ALIGNMENT
+            glTexImage2D(3553, 0, 6408, (*ep).width, (*ep).height, 0, 6408, 5121, (*ep).gl_pixels as *void);
+            (*ep).gl_dirty = false;
+        }
+        return (*ep).gl_tex_id;
+    }
+}
+
+fn sp_tex_mgr_as_texture(mgr: SpTextureManager, tex_id: i32): SpTexture {
+    let ep: *SpTextureEntry = sp_tex_mgr_get(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) {
+            return SpTexture { id: 0, width: 0, height: 0, pixels: 0 as *i32 };
+        }
+        return SpTexture {
+            id: (*ep).id,
+            width: (*ep).width,
+            height: (*ep).height,
+            pixels: (*ep).pixels,
+        };
+    }
+}
+
+fn sp_tex_mgr_get_p(mgr: *SpTextureManager, tex_id: i32): *SpTextureEntry {
+    unsafe {
+        if ((mgr as i64) == (0 as i64) || ((*mgr).entries as i64) == (0 as i64) || tex_id <= 0) {
+            return 0 as *SpTextureEntry;
+        }
+        let esz: i64 = sizeof(SpTextureEntry) as i64;
+        mut i: i32 = 0;
+        while (i < (*mgr).capacity) {
+            let ep: *SpTextureEntry = (((*mgr).entries as i64) + ((i as i64) * esz)) as *SpTextureEntry;
+            if ((*ep).used && (*ep).id == tex_id) {
+                return ep;
+            }
+            i = i + 1;
+        }
+        return 0 as *SpTextureEntry;
+    }
+}
+
+fn sp_tex_mgr_as_texture_p(mgr: *SpTextureManager, tex_id: i32): SpTexture {
+    let ep: *SpTextureEntry = sp_tex_mgr_get_p(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) {
+            return SpTexture { id: 0, width: 0, height: 0, pixels: 0 as *i32 };
+        }
+        return SpTexture {
+            id: (*ep).id,
+            width: (*ep).width,
+            height: (*ep).height,
+            pixels: (*ep).pixels,
+        };
+    }
+}
+
+fn sp_tex_mgr_create_rgba_p(mgr: *SpTextureManager, width: i32, height: i32, filter: i32, wrap: i32): i32 {
+    unsafe {
+        if ((mgr as i64) == (0 as i64)) { return -1; }
+        return sp_tex_mgr_create_rgba(*mgr, width, height, filter, wrap);
+    }
+}
+
+fn sp_tex_mgr_set_pixel_p(mgr: *SpTextureManager, tex_id: i32, x: i32, y: i32, argb: i32): void {
+    let ep: *SpTextureEntry = sp_tex_mgr_get_p(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64)) { return; }
+        if (x >= 0 && x < (*ep).width && y >= 0 && y < (*ep).height) {
+            let off: i64 = ((y as i64) * ((*ep).width as i64) + (x as i64)) * (4 as i64);
+            *(((((*ep).pixels) as i64) + off) as *i32) = argb;
+            (*ep).gl_dirty = true;
+        }
+    }
+}
+
+fn sp_tex_mgr_sync_gl_p(mgr: *SpTextureManager, tex_id: i32): i32 {
+    let ep: *SpTextureEntry = sp_tex_mgr_get_p(mgr, tex_id);
+    unsafe {
+        if ((ep as i64) == (0 as i64) || (((*ep).pixels as i64) == (0 as i64))) {
+            return 0;
+        }
+        if ((*ep).gl_tex_id == 0) {
+            mut gid: i32 = 0;
+            glGenTextures(1, &gid);
+            (*ep).gl_tex_id = gid;
+            (*ep).gl_dirty = true;
+        }
+        if ((*ep).gl_dirty && (*ep).gl_tex_id > 0) {
+            let count: i32 = (*ep).width * (*ep).height;
+            let bytes: i64 = (count as i64) * (4 as i64);
+            if (((*ep).gl_pixels as i64) == (0 as i64)) {
+                (*ep).gl_pixels = sph_alloc(bytes) as *i32;
+            }
+            sp_tex_convert_argb_to_gl_rgba((*ep).pixels, (*ep).gl_pixels, count);
+            glBindTexture(3553, (*ep).gl_tex_id);
+            mut gl_filt: i32 = 9728;
+            if ((*ep).filter == sp_tex_filter_linear()) { gl_filt = 9729; }
+            glTexParameteri(3553, 10241, gl_filt);
+            glTexParameteri(3553, 10240, gl_filt);
+            mut gl_wrap: i32 = 10496;
+            if ((*ep).wrap == sp_tex_wrap_repeat()) { gl_wrap = 10497; }
+            glTexParameteri(3553, 10242, gl_wrap);
+            glTexParameteri(3553, 10243, gl_wrap);
+            glPixelStorei(3317, 4);
+            glTexImage2D(3553, 0, 6408, (*ep).width, (*ep).height, 0, 6408, 5121, (*ep).gl_pixels as *void);
+            (*ep).gl_dirty = false;
+        }
+        return (*ep).gl_tex_id;
+    }
+}
+

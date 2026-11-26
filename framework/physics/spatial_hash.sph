@@ -1,0 +1,226 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Unbounded Dynamic Spatial Hash Broadphase
+// Replaces fixed-size grid limits with an open-bucket hash table supporting
+// arbitrary negative/positive world coordinates and duplicate-free queries.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "aabb.sph";
+
+struct SpSpatialHash {
+    cell_size: f32,
+    inv_cell_size: f32,
+    bucket_count: i32,  // power of 2
+    bucket_mask: i32,
+    head: *i32,         // [bucket_count] -> node index or -1
+    node_body: *i32,    // [node_cap] -> body index
+    node_next: *i32,    // [node_cap] -> next node index or -1
+    node_count: i32,
+    node_cap: i32,
+    query_stamp: *i32,  // [body_cap] -> stamp for O(1) dedup
+    cur_stamp: i32,
+    body_cap: i32,
+}
+
+fn sp_spatial_hash_create(cell_size: f32, bucket_pow2: i32, max_nodes: i32, body_cap: i32): SpSpatialHash {
+    mut cs: f32 = cell_size;
+    if (cs < (4.0 as f32)) { cs = 4.0 as f32; }
+    mut bc: i32 = 256;
+    while (bc < bucket_pow2) { bc = bc * 2; }
+    mut ncap: i32 = max_nodes;
+    if (ncap < 256) { ncap = 256; }
+    mut bcap: i32 = body_cap;
+    if (bcap < 64) { bcap = 64; }
+
+    unsafe {
+        let head: *i32 = sph_alloc((bc as i64) * (4 as i64)) as *i32;
+        let nb: *i32 = sph_alloc((ncap as i64) * (4 as i64)) as *i32;
+        let nn: *i32 = sph_alloc((ncap as i64) * (4 as i64)) as *i32;
+        let qs: *i32 = sph_alloc((bcap as i64) * (4 as i64)) as *i32;
+
+        mut i: i32 = 0;
+        while (i < bc) {
+            *(((head as i64) + ((i * 4) as i64)) as *i32) = 0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < bcap) {
+            *(((qs as i64) + ((i * 4) as i64)) as *i32) = 0;
+            i = i + 1;
+        }
+
+        return SpSpatialHash {
+            cell_size: cs,
+            inv_cell_size: (1.0 as f32) / cs,
+            bucket_count: bc,
+            bucket_mask: bc - 1,
+            head: head,
+            node_body: nb,
+            node_next: nn,
+            node_count: 0,
+            node_cap: ncap,
+            query_stamp: qs,
+            cur_stamp: 1,
+            body_cap: bcap,
+        };
+    }
+}
+
+fn sp_spatial_hash_destroy_ptr(sh: *SpSpatialHash): void {
+    unsafe {
+        if ((sh as i64) == (0 as i64)) { return; }
+        if (((*sh).head as i64) != (0 as i64)) { sph_free((*sh).head as *void); (*sh).head = 0 as *i32; }
+        if (((*sh).node_body as i64) != (0 as i64)) { sph_free((*sh).node_body as *void); (*sh).node_body = 0 as *i32; }
+        if (((*sh).node_next as i64) != (0 as i64)) { sph_free((*sh).node_next as *void); (*sh).node_next = 0 as *i32; }
+        if (((*sh).query_stamp as i64) != (0 as i64)) { sph_free((*sh).query_stamp as *void); (*sh).query_stamp = 0 as *i32; }
+        (*sh).node_count = 0;
+        (*sh).bucket_count = 0;
+    }
+}
+
+fn sp_spatial_hash_destroy(&sh: SpSpatialHash): void {
+    sp_spatial_hash_destroy_ptr(&sh);
+}
+
+fn sp_spatial_hash_clear_ptr(sh: *SpSpatialHash): void {
+    unsafe {
+        if ((sh as i64) == (0 as i64) || ((*sh).head as i64) == (0 as i64)) { return; }
+        mut i: i32 = 0;
+        while (i < (*sh).bucket_count) {
+            *(((((*sh).head) as i64) + ((i * 4) as i64)) as *i32) = 0;
+            i = i + 1;
+        }
+        (*sh).node_count = 0;
+    }
+}
+
+fn sp_spatial_hash_clear(&sh: SpSpatialHash): void {
+    sp_spatial_hash_clear_ptr(&sh);
+}
+
+fn sp_spatial_cell_coord(val: f32, inv_cs: f32): i32 {
+    let f: f32 = sp_floor(val * inv_cs);
+    if (f < (0.0 as f32)) {
+        return -(sp_floor(-f) as i32);
+    }
+    return f as i32;
+}
+
+fn sp_spatial_hash_cell(cx: i32, cy: i32, mask: i32): i32 {
+    let h: i32 = (cx * 73856093) ^ (cy * 19349663);
+    return h & mask;
+}
+
+fn sp_spatial_hash_insert(sh: *SpSpatialHash, body_idx: i32, box: *SpAABB): void {
+    unsafe {
+        if ((sh as i64) == (0 as i64) || (box as i64) == (0 as i64)) { return; }
+        let inv: f32 = (*sh).inv_cell_size;
+        let min_cx: i32 = sp_spatial_cell_coord((*box).min_x, inv);
+        let max_cx: i32 = sp_spatial_cell_coord((*box).max_x, inv);
+        let min_cy: i32 = sp_spatial_cell_coord((*box).min_y, inv);
+        let max_cy: i32 = sp_spatial_cell_coord((*box).max_y, inv);
+
+        mut cy: i32 = min_cy;
+        while (cy <= max_cy) {
+            mut cx: i32 = min_cx;
+            while (cx <= max_cx) {
+                if ((*sh).node_count < (*sh).node_cap) {
+                    let b_idx: i32 = sp_spatial_hash_cell(cx, cy, (*sh).bucket_mask);
+                    let n_idx: i32 = (*sh).node_count;
+                    (*sh).node_count = n_idx + 1;
+
+                    let head_ptr: *i32 = (((*sh).head as i64) + ((b_idx * 4) as i64)) as *i32;
+                    let old_head: i32 = *head_ptr;
+                    *((( (*sh).node_body as i64) + ((n_idx * 4) as i64)) as *i32) = body_idx;
+                    *((( (*sh).node_next as i64) + ((n_idx * 4) as i64)) as *i32) = old_head;
+                    *head_ptr = n_idx + 1;
+                }
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+    }
+}
+
+struct SpHashQueryOut {
+    ids: *i32,
+    max_out: i32,
+}
+
+fn sp_spatial_hash_query(sh: *SpSpatialHash, box: *SpAABB, out: *SpHashQueryOut): i32 {
+    unsafe {
+        if ((sh as i64) == (0 as i64) || (box as i64) == (0 as i64) || (out as i64) == (0 as i64)) {
+            return 0;
+        }
+        (*sh).cur_stamp = (*sh).cur_stamp + 1;
+        let stamp: i32 = (*sh).cur_stamp;
+        let inv: f32 = (*sh).inv_cell_size;
+        let min_cx: i32 = sp_spatial_cell_coord((*box).min_x, inv);
+        let max_cx: i32 = sp_spatial_cell_coord((*box).max_x, inv);
+        let min_cy: i32 = sp_spatial_cell_coord((*box).min_y, inv);
+        let max_cy: i32 = sp_spatial_cell_coord((*box).max_y, inv);
+
+        mut count: i32 = 0;
+        mut cy: i32 = min_cy;
+        while (cy <= max_cy) {
+            mut cx: i32 = min_cx;
+            while (cx <= max_cx) {
+                let b_idx: i32 = sp_spatial_hash_cell(cx, cy, (*sh).bucket_mask);
+                mut cur: i32 = *((( (*sh).head as i64) + ((b_idx * 4) as i64)) as *i32);
+                while (cur > 0) {
+                    let n_idx: i32 = cur - 1;
+                    let bid: i32 = *((( (*sh).node_body as i64) + ((n_idx * 4) as i64)) as *i32);
+                    if (bid >= 0 && bid < (*sh).body_cap) {
+                        let st_ptr: *i32 = (((*sh).query_stamp as i64) + ((bid * 4) as i64)) as *i32;
+                        if (*st_ptr != stamp) {
+                            *st_ptr = stamp;
+                            if (count < (*out).max_out) {
+                                *(((((*out).ids) as i64) + ((count * 4) as i64)) as *i32) = bid;
+                                count = count + 1;
+                            }
+                        }
+                    }
+                    cur = *((( (*sh).node_next as i64) + ((n_idx * 4) as i64)) as *i32);
+                }
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+        return count;
+    }
+}
+
+// SIMD 4-way AABB vs reference AABB overlap mask (returns 4-bit mask: bit i set if boxes[i] overlaps ref)
+fn sp_simd_aabb_overlap_4(ref_box: *SpAABB, b0: *SpAABB, b1: *SpAABB, b2: *SpAABB, b3: *SpAABB): i32 {
+    unsafe {
+        let r_min_x = f32x4::splat((*ref_box).min_x);
+        let r_max_x = f32x4::splat((*ref_box).max_x);
+        let r_min_y = f32x4::splat((*ref_box).min_y);
+        let r_max_y = f32x4::splat((*ref_box).max_y);
+
+        let min_x = f32x4((*b0).min_x, (*b1).min_x, (*b2).min_x, (*b3).min_x);
+        let max_x = f32x4((*b0).max_x, (*b1).max_x, (*b2).max_x, (*b3).max_x);
+        let min_y = f32x4((*b0).min_y, (*b1).min_y, (*b2).min_y, (*b3).min_y);
+        let max_y = f32x4((*b0).max_y, (*b1).max_y, (*b2).max_y, (*b3).max_y);
+
+        // Overlap along X: min(r_max_x, max_x) > max(r_min_x, min_x)
+        let ox = r_max_x.min(max_x) - r_min_x.max(min_x);
+        let oy = r_max_y.min(max_y) - r_min_y.max(min_y);
+
+        mut ox_arr: [f32; 4] = [0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32];
+        mut oy_arr: [f32; 4] = [0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32];
+        f32x4::store(&ox_arr[0], ox);
+        f32x4::store(&oy_arr[0], oy);
+
+        mut mask: i32 = 0;
+        let zero_f: f32 = 0.0 as f32;
+        if (ox_arr[0] > zero_f && oy_arr[0] > zero_f) { mask = mask | 1; }
+        if (ox_arr[1] > zero_f && oy_arr[1] > zero_f) { mask = mask | 2; }
+        if (ox_arr[2] > zero_f && oy_arr[2] > zero_f) { mask = mask | 4; }
+        if (ox_arr[3] > zero_f && oy_arr[3] > zero_f) { mask = mask | 8; }
+        return mask;
+    }
+}

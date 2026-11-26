@@ -1,0 +1,49 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - General-Purpose Kinematic Physics Body
+// ============================================================================
+
+import "../math/vec.sph";
+
+struct SpPhysicsBody {
+    pos_x: f32,
+    pos_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    width: f32,
+    height: f32,
+    is_grounded: bool,
+    was_grounded: bool,
+    gravity_scale: f32,
+    drag: f32,
+}
+
+fn sp_physics_body_create(x: f32, y: f32, w: f32, h: f32): SpPhysicsBody {
+    return SpPhysicsBody {
+        pos_x: x,
+        pos_y: y,
+        vel_x: 0.0 as f32,
+        vel_y: 0.0 as f32,
+        width: w,
+        height: h,
+        is_grounded: false,
+        was_grounded: false,
+        gravity_scale: 1.0 as f32,
+        drag: 0.0 as f32,
+    };
+}
+
+fn sp_physics_body_step(&body: SpPhysicsBody, gravity_x: f32, gravity_y: f32, dt: f32): void {
+    body.vel_x = body.vel_x + gravity_x * body.gravity_scale * dt;
+    body.vel_y = body.vel_y + gravity_y * body.gravity_scale * dt;
+    if (body.drag > (0.0 as f32)) {
+        mut damp: f32 = (1.0 as f32) - body.drag * dt;
+        if (damp < (0.0 as f32)) { damp = 0.0 as f32; }
+        body.vel_x = body.vel_x * damp;
+        body.vel_y = body.vel_y * damp;
+    }
+    body.pos_x = body.pos_x + body.vel_x * dt;
+    body.pos_y = body.pos_y + body.vel_y * dt;
+}
+

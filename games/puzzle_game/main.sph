@@ -1,0 +1,54 @@
+<?php
+
+// ============================================================================
+// Grid Puzzle Game - Standalone Executable Entry Point
+// ============================================================================
+
+import "puzzle_core.sph";
+
+fn main(): i32 {
+    let w: i32 = 480;
+    let h: i32 = 480;
+    mut win: SpWindow = sp_window_create("SantientPHP Puzzle Game", w, h, false);
+    if (!sp_window_is_valid(win)) { return 1; }
+
+    mut cvs: SpCanvas = sp_canvas_create(win.hwnd, w, h);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(16);
+    mut backend = new SpCanvasBackend();
+    backend.state = sp_canvas_state_create(&cvs, &tmgr, w, h);
+
+    let g: *SpPuzzleGame = sp_puzzle_create();
+    mut clk: SpClock = sp_clock_create();
+    mut inp: SpRawInput = sp_raw_input_create();
+
+    while (sp_window_pump(win)) {
+        let dt: f32 = sp_clock_tick(clk, 0.05 as f32);
+        sp_raw_input_poll(inp, win, cvs.handle);
+        unsafe {
+            if (sp_raw_just_pressed(inp, sp_key_w()) || sp_raw_just_pressed(inp, sp_key_up())) { sp_puzzle_try_move(g, 0, -1); }
+            if (sp_raw_just_pressed(inp, sp_key_s()) || sp_raw_just_pressed(inp, sp_key_down())) { sp_puzzle_try_move(g, 0, 1); }
+            if (sp_raw_just_pressed(inp, sp_key_a()) || sp_raw_just_pressed(inp, sp_key_left())) { sp_puzzle_try_move(g, -1, 0); }
+            if (sp_raw_just_pressed(inp, sp_key_d()) || sp_raw_just_pressed(inp, sp_key_right())) { sp_puzzle_try_move(g, 1, 0); }
+            if (sp_raw_just_pressed(inp, sp_key_z())) { sp_puzzle_undo(g); }
+            if (sp_raw_just_pressed(inp, sp_key_y())) { sp_puzzle_redo(g); }
+            if (sp_raw_just_pressed(inp, sp_key_r())) { sp_puzzle_load_level(g, (*g).level_idx); }
+            if (sp_raw_just_pressed(inp, 78) || sp_raw_just_pressed(inp, sp_key_enter())) {
+                let next_l: i32 = ((*g).level_idx + 1) % 2;
+                sp_puzzle_load_level(g, next_l);
+            }
+            sp_ui_update_tweens((*g).ui, dt);
+        }
+
+        backend.begin_frame(-15395562);
+        sp_puzzle_render(g, backend);
+        backend.end_frame();
+        sp_sleep_ms(16);
+    }
+
+    sp_puzzle_destroy(g);
+    sp_canvas_state_destroy(backend.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_window_close(win);
+    return 0;
+}

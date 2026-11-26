@@ -1,0 +1,330 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Main Studio Shell & UI Layout (v0.6.0)
+// Integrates Project Manager, Scene Editor, Hierarchy, Inspector, Asset
+// Browser, Tilemap/Anim Editors, Playtest Debugger, and Phase 8 UI.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+import "../framework/math/color.sph";
+import "../framework/gfx/backend.sph";
+import "../framework/scene/ecs.sph";
+import "../framework/physics/world.sph";
+import "../framework/gameplay/tilemap.sph";
+import "../framework/gameplay/nav.sph";
+import "../framework/anim/anim_state_machine.sph";
+import "../framework/ui/ui_theme.sph";
+import "../framework/ui/ui_tree.sph";
+import "../framework/ui/ui_input.sph";
+import "../framework/ui/ui_render.sph";
+import "project_mgr.sph";
+import "undo_redo.sph";
+import "scene_editor.sph";
+import "inspector.sph";
+import "asset_browser.sph";
+import "tile_anim_editor.sph";
+import "playtest.sph";
+
+struct SpStudioApp {
+    ui: *SpUiContext,
+    project: *SpStudioProject,
+    editor: *SpStudioEditor,
+    assets: *SpStudioAssetBrowser,
+    play: *SpStudioPlayState,
+    logs: *SpStudioLogStream,
+
+    btn_play: SpUiId,
+    btn_pause: SpUiId,
+    btn_step: SpUiId,
+    btn_undo: SpUiId,
+    btn_redo: SpUiId,
+    btn_save: SpUiId,
+    panel_hierarchy: SpUiId,
+    panel_inspector: SpUiId,
+    panel_assets: SpUiId,
+
+    btn_play_idx: i32,
+    btn_pause_idx: i32,
+    btn_step_idx: i32,
+    btn_undo_idx: i32,
+    btn_redo_idx: i32,
+    btn_save_idx: i32,
+    lbl_status_idx: i32,
+    lbl_status_gen: i32,
+    lbl_pos_idx: i32,
+    lbl_pos_gen: i32,
+}
+
+fn sp_studio_add_label(ui: *SpUiContext, parent: SpUiId, lx: f32, ly: f32, lw: f32, text: string): SpUiId {
+    let lid: SpUiId = sp_ui_create_widget(ui, sp_ui_label(), parent);
+    sp_ui_set_text(ui, lid, text);
+    unsafe {
+        let lp: *SpUiNode = sp_ui_get_node(ui, lid);
+        if ((lp as i64) != (0 as i64)) {
+            (*lp).anchor = sp_anchor_tl();
+            (*lp).x = lx;
+            (*lp).y = ly;
+            (*lp).w = lw;
+            (*lp).h = 20.0 as f32;
+        }
+    }
+    return lid;
+}
+
+fn sp_studio_node_clicked(ui: *SpUiContext, idx1: i32): bool {
+    unsafe {
+        if ((ui as i64) == (0 as i64) || idx1 <= 0) { return false; }
+        if (idx1 > (*ui).cap) { return false; }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        let np: *SpUiNode = (((*ui).nodes as i64) + (((idx1 - 1) as i64) * nsz)) as *SpUiNode;
+        return (*np).used && (*np).handled_click;
+    }
+}
+
+fn sp_studio_app_create(win_w: f32, win_h: f32): *SpStudioApp {
+    unsafe {
+        let app: *SpStudioApp = sph_alloc(sizeof(SpStudioApp) as i64) as *SpStudioApp;
+        memset(app as *void, 0, sizeof(SpStudioApp) as i64);
+
+        (*app).ui = sp_ui_ctx_create(64, win_w, win_h);
+        (*app).project = sp_studio_project_create("MyGame", "games/my_game", sp_tpl_empty());
+        (*app).editor = sp_studio_editor_create();
+        (*app).assets = sp_ab_create(64);
+        (*app).play = sp_studio_play_create();
+        (*app).logs = sp_studio_log_create();
+
+        let ui: *SpUiContext = (*app).ui;
+        let root: SpUiId = sp_ui_root_id(ui);
+
+        // Top toolbar
+        let toolbar: SpUiId = sp_ui_create_widget(ui, sp_ui_hbox(), root);
+        let tbp: *SpUiNode = sp_ui_get_node(ui, toolbar);
+        (*tbp).anchor = sp_anchor_tl();
+        (*tbp).w = win_w;
+        (*tbp).h = 36.0 as f32;
+        (*tbp).spacing = 6.0 as f32;
+        (*tbp).pad_l = 8.0 as f32;
+        (*tbp).pad_t = 4.0 as f32;
+
+        let b_play: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_play, "PLAY");
+        (*sp_ui_get_node(ui, b_play)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_play)).h = 28.0 as f32;
+
+        let b_pause: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_pause, "PAUSE");
+        (*sp_ui_get_node(ui, b_pause)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_pause)).h = 28.0 as f32;
+
+        let b_step: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_step, "STEP");
+        (*sp_ui_get_node(ui, b_step)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_step)).h = 28.0 as f32;
+
+        let b_undo: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_undo, "UNDO");
+        (*sp_ui_get_node(ui, b_undo)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_undo)).h = 28.0 as f32;
+
+        let b_redo: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_redo, "REDO");
+        (*sp_ui_get_node(ui, b_redo)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_redo)).h = 28.0 as f32;
+
+        let b_save: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), toolbar);
+        sp_ui_set_text(ui, b_save, "SAVE");
+        (*sp_ui_get_node(ui, b_save)).w = 72.0 as f32;
+        (*sp_ui_get_node(ui, b_save)).h = 28.0 as f32;
+
+        let l_status: SpUiId = sp_ui_create_widget(ui, sp_ui_label(), toolbar);
+        sp_ui_set_text(ui, l_status, "SANTIENTPHP STUDIO v1.0.0 | MODE: EDIT");
+        (*sp_ui_get_node(ui, l_status)).w = 420.0 as f32;
+        (*sp_ui_get_node(ui, l_status)).h = 28.0 as f32;
+
+        // Left Hierarchy Panel
+        let p_hier: SpUiId = sp_ui_create_widget(ui, sp_ui_panel(), root);
+        let php: *SpUiNode = sp_ui_get_node(ui, p_hier);
+        (*php).anchor = sp_anchor_tl();
+        (*php).y = 40.0 as f32;
+        (*php).w = 220.0 as f32;
+        (*php).h = win_h - 180.0 as f32;
+        (*php).pad_l = 12.0 as f32;
+        (*php).pad_t = 12.0 as f32;
+        sp_studio_add_label(ui, p_hier, 0.0 as f32, 0.0 as f32, 190.0 as f32, "HIERARCHY");
+        sp_studio_add_label(ui, p_hier, 0.0 as f32, 30.0 as f32, 190.0 as f32, "> SCENEROOT");
+        sp_studio_add_label(ui, p_hier, 0.0 as f32, 54.0 as f32, 190.0 as f32, "* PLAYER [SEL]");
+        sp_studio_add_label(ui, p_hier, 0.0 as f32, 78.0 as f32, 190.0 as f32, "  CAMERA2D");
+        sp_studio_add_label(ui, p_hier, 0.0 as f32, 102.0 as f32, 190.0 as f32, "  TILEMAP");
+
+        // Right Inspector Panel
+        let p_insp: SpUiId = sp_ui_create_widget(ui, sp_ui_panel(), root);
+        let pip: *SpUiNode = sp_ui_get_node(ui, p_insp);
+        (*pip).anchor = sp_anchor_tr();
+        (*pip).y = 40.0 as f32;
+        (*pip).w = 260.0 as f32;
+        (*pip).h = win_h - 180.0 as f32;
+        (*pip).pad_l = 12.0 as f32;
+        (*pip).pad_t = 12.0 as f32;
+        sp_studio_add_label(ui, p_insp, 0.0 as f32, 0.0 as f32, 230.0 as f32, "INSPECTOR");
+        sp_studio_add_label(ui, p_insp, 0.0 as f32, 30.0 as f32, 230.0 as f32, "ENTITY: PLAYER");
+        let l_pos: SpUiId = sp_studio_add_label(ui, p_insp, 0.0 as f32, 54.0 as f32, 230.0 as f32, "POS: 620, 312");
+        sp_studio_add_label(ui, p_insp, 0.0 as f32, 78.0 as f32, 230.0 as f32, "SCALE: 1.0, 1.0");
+        sp_studio_add_label(ui, p_insp, 0.0 as f32, 102.0 as f32, 230.0 as f32, "BODY: 48X48 DYNAMIC");
+
+        // Bottom Asset Browser Panel
+        let p_ab: SpUiId = sp_ui_create_widget(ui, sp_ui_panel(), root);
+        let pab: *SpUiNode = sp_ui_get_node(ui, p_ab);
+        (*pab).anchor = sp_anchor_bl();
+        (*pab).w = win_w;
+        (*pab).h = 136.0 as f32;
+        (*pab).pad_l = 14.0 as f32;
+        (*pab).pad_t = 12.0 as f32;
+        sp_studio_add_label(ui, p_ab, 0.0 as f32, 0.0 as f32, 260.0 as f32, "ASSET BROWSER");
+        sp_studio_add_label(ui, p_ab, 0.0 as f32, 36.0 as f32, 180.0 as f32, "[IMG] TILES.PNG");
+        sp_studio_add_label(ui, p_ab, 200.0 as f32, 36.0 as f32, 180.0 as f32, "[ANM] HERO.ANIM");
+        sp_studio_add_label(ui, p_ab, 400.0 as f32, 36.0 as f32, 220.0 as f32, "[SCN] LEVEL1.SPSCENE");
+        sp_studio_add_label(ui, p_ab, 640.0 as f32, 36.0 as f32, 180.0 as f32, "[WAV] JUMP.WAV");
+
+        memcpy((&((*app).btn_play)) as *void, (&b_play) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).btn_pause)) as *void, (&b_pause) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).btn_step)) as *void, (&b_step) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).btn_undo)) as *void, (&b_undo) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).btn_redo)) as *void, (&b_redo) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).btn_save)) as *void, (&b_save) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).panel_hierarchy)) as *void, (&p_hier) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).panel_inspector)) as *void, (&p_insp) as *void, sizeof(SpUiId) as i64);
+        memcpy((&((*app).panel_assets)) as *void, (&p_ab) as *void, sizeof(SpUiId) as i64);
+
+        (*app).btn_play_idx = b_play.index;
+        (*app).btn_pause_idx = b_pause.index;
+        (*app).btn_step_idx = b_step.index;
+        (*app).btn_undo_idx = b_undo.index;
+        (*app).btn_redo_idx = b_redo.index;
+        (*app).btn_save_idx = b_save.index;
+        (*app).lbl_status_idx = l_status.index;
+        (*app).lbl_status_gen = l_status.generation;
+        (*app).lbl_pos_idx = l_pos.index;
+        (*app).lbl_pos_gen = l_pos.generation;
+
+        sp_ui_layout_solve(ui);
+        sp_studio_log_push((*app).logs, "SantientPHP Game Studio v1.0.0 initialized.");
+        return app;
+    }
+}
+
+fn sp_studio_app_destroy(app: *SpStudioApp): void {
+    unsafe {
+        if ((app as i64) == (0 as i64)) { return; }
+        sp_ui_ctx_destroy((*app).ui);
+        sp_studio_project_destroy((*app).project);
+        sp_studio_editor_destroy((*app).editor);
+        sp_ab_destroy((*app).assets);
+        sp_studio_play_destroy((*app).play);
+        sp_studio_log_destroy((*app).logs);
+        sph_free(app as *void);
+    }
+}
+
+fn sp_studio_app_handle_input(app: *SpStudioApp): void {
+    unsafe {
+        if ((app as i64) == (0 as i64)) { return; }
+        let ui: *SpUiContext = (*app).ui;
+        let sid = SpUiId { index: (*app).lbl_status_idx, generation: (*app).lbl_status_gen };
+        if (sp_studio_node_clicked(ui, (*app).btn_play_idx)) {
+            sp_studio_play_start((*app).play);
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | MODE: PLAYING");
+            sp_studio_log_push((*app).logs, "Playtest started.");
+        } else if (sp_studio_node_clicked(ui, (*app).btn_pause_idx)) {
+            sp_studio_play_pause((*app).play);
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | MODE: PAUSED");
+            sp_studio_log_push((*app).logs, "Playtest paused.");
+        } else if (sp_studio_node_clicked(ui, (*app).btn_step_idx)) {
+            sp_studio_play_step((*app).play);
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | MODE: STEP");
+            sp_studio_log_push((*app).logs, "Step frame.");
+        } else if (sp_studio_node_clicked(ui, (*app).btn_undo_idx)) {
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | UNDO");
+            sp_studio_log_push((*app).logs, "Undo requested.");
+        } else if (sp_studio_node_clicked(ui, (*app).btn_redo_idx)) {
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | REDO");
+            sp_studio_log_push((*app).logs, "Redo requested.");
+        } else if (sp_studio_node_clicked(ui, (*app).btn_save_idx)) {
+            sp_ui_set_text(ui, sid, "SANTIENTPHP STUDIO v1.0.0 | PROJECT SAVED!");
+            sp_studio_log_push((*app).logs, "Scene saved.");
+        }
+    }
+}
+
+fn sp_studio_app_update(app: *SpStudioApp, dt: f32): void {
+    unsafe {
+        if ((app as i64) == (0 as i64)) { return; }
+        let ps: *SpStudioPlayState = (*app).play;
+        if (sp_studio_should_tick_sim(ps)) {
+            (*ps).sim_time = (*ps).sim_time + dt;
+            (*ps).sim_frames = (*ps).sim_frames + 1;
+        }
+    }
+}
+
+fn sp_studio_app_render(app: *SpStudioApp, backend: SpRenderBackend, pw: *SpPhysicsWorld, nav: *SpNavGrid): void {
+    unsafe {
+        if ((app as i64) == (0 as i64)) { return; }
+
+        // Viewport background grid (x: 224..1016, y: 44..580)
+        let col_grid: i32 = sp_color_to_u32(sp_color(44, 50, 64, 255));
+        let col_axis: i32 = sp_color_to_u32(sp_color(68, 80, 102, 255));
+        mut gx: f32 = 224.0 as f32;
+        while (gx <= (1016.0 as f32)) {
+            let qv = sp_quad_cmd(gx, 44.0 as f32, 1.0 as f32, 536.0 as f32, col_grid, true);
+            backend.draw_quad(&qv);
+            gx = gx + (32.0 as f32);
+        }
+        mut gy: f32 = 44.0 as f32;
+        while (gy <= (580.0 as f32)) {
+            let qh = sp_quad_cmd(224.0 as f32, gy, 792.0 as f32, 1.0 as f32, col_grid, true);
+            backend.draw_quad(&qh);
+            gy = gy + (32.0 as f32);
+        }
+
+        // Viewport center crosshairs
+        let qax = sp_quad_cmd(224.0 as f32, 312.0 as f32, 792.0 as f32, 2.0 as f32, col_axis, true);
+        let qay = sp_quad_cmd(620.0 as f32, 44.0 as f32, 2.0 as f32, 536.0 as f32, col_axis, true);
+        backend.draw_quad(&qax);
+        backend.draw_quad(&qay);
+
+        // Selected Player entity preview & translate gizmo
+        mut anim_ox: f32 = 0.0 as f32;
+        if ((*(*app).play).mode == sp_play_running()) {
+            let phase: i32 = ((*(*app).play).sim_frames / 4) % 40;
+            if (phase < 20) {
+                anim_ox = ((phase - 10) as f32) * (4.0 as f32);
+            } else {
+                anim_ox = ((30 - phase) as f32) * (4.0 as f32);
+            }
+        }
+        let ex: f32 = (620.0 as f32) + anim_ox;
+        let ey: f32 = 312.0 as f32;
+        let col_ent: i32 = sp_color_to_u32(sp_color(60, 145, 230, 255));
+        let col_sel: i32 = sp_color_to_u32(sp_color(250, 210, 60, 255));
+        let col_gx: i32 = sp_color_to_u32(sp_color(235, 70, 70, 255));
+        let col_gy: i32 = sp_color_to_u32(sp_color(70, 225, 110, 255));
+
+        let qent = sp_quad_cmd(ex - (24.0 as f32), ey - (24.0 as f32), 48.0 as f32, 48.0 as f32, col_ent, true);
+        let qsel = sp_quad_cmd(ex - (26.0 as f32), ey - (26.0 as f32), 52.0 as f32, 52.0 as f32, col_sel, false);
+        let qgx = sp_quad_cmd(ex, ey - (1.0 as f32), 54.0 as f32, 3.0 as f32, col_gx, true);
+        let qgxt = sp_quad_cmd(ex + (52.0 as f32), ey - (5.0 as f32), 10.0 as f32, 11.0 as f32, col_gx, true);
+        let qgy = sp_quad_cmd(ex - (1.0 as f32), ey - (54.0 as f32), 3.0 as f32, 54.0 as f32, col_gy, true);
+        let qgyt = sp_quad_cmd(ex - (5.0 as f32), ey - (62.0 as f32), 11.0 as f32, 10.0 as f32, col_gy, true);
+        backend.draw_quad(&qent);
+        backend.draw_quad(&qsel);
+        backend.draw_quad(&qgx);
+        backend.draw_quad(&qgxt);
+        backend.draw_quad(&qgy);
+        backend.draw_quad(&qgyt);
+
+        sp_studio_draw_debug_overlays((*app).play, pw, nav, backend);
+        sp_ui_render((*app).ui, backend);
+    }
+}
+

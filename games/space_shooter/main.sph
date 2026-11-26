@@ -1,0 +1,53 @@
+<?php
+
+// ============================================================================
+// Space Shooter - Standalone Executable Entry Point
+// ============================================================================
+
+import "shooter_core.sph";
+
+fn main(): i32 {
+    let w: i32 = 640;
+    let h: i32 = 480;
+    mut win: SpWindow = sp_window_create("SantientPHP Space Shooter", w, h, false);
+    if (!sp_window_is_valid(win)) { return 1; }
+
+    mut cvs: SpCanvas = sp_canvas_create(win.hwnd, w, h);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(16);
+    mut backend = new SpCanvasBackend();
+    backend.state = sp_canvas_state_create(&cvs, &tmgr, w, h);
+
+    let g: *SpShooterGame = sp_shooter_create();
+    sp_shooter_spawn_wave(g, 5);
+    mut clk: SpClock = sp_clock_create();
+    mut inp: SpRawInput = sp_raw_input_create();
+
+    while (sp_window_pump(win)) {
+        let dt: f32 = sp_clock_tick(clk, 0.05 as f32);
+        sp_raw_input_poll(inp, win, cvs.handle);
+        mut mx: f32 = 0.0 as f32;
+        if (sp_raw_is_down(inp, sp_key_a()) || sp_raw_is_down(inp, sp_key_left())) { mx = mx - (1.0 as f32); }
+        if (sp_raw_is_down(inp, sp_key_d()) || sp_raw_is_down(inp, sp_key_right())) { mx = mx + (1.0 as f32); }
+        unsafe {
+            if (sp_raw_is_down(inp, sp_key_space()) && (*g).fire_cd <= (0.0 as f32)) {
+                if (sp_shooter_fire(g)) { (*g).fire_cd = 0.18 as f32; }
+            }
+            if (sp_raw_just_pressed(inp, sp_key_r())) {
+                sp_shooter_reset(g);
+            }
+        }
+        sp_shooter_step(g, mx, dt);
+
+        backend.begin_frame(-16119272);
+        sp_shooter_render(g, backend);
+        backend.end_frame();
+        sp_sleep_ms(16);
+    }
+
+    sp_shooter_destroy(g);
+    sp_canvas_state_destroy(backend.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_window_close(win);
+    return 0;
+}

@@ -1,0 +1,122 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Headless Engine Lifecycle & Clean Teardown
+// Proves framework compiles standalone with ZERO Bigfoot references and
+// runs sp_engine_init -> N * sp_engine_step -> sp_engine_shutdown leak-free.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+class HeadlessTestApp implements SpGameApp {
+    fixed_ticks: i32,
+    update_ticks: i32,
+    init_called: bool,
+    shutdown_called: bool,
+
+    fn on_init(ctx: *SpEngineContext): Result<bool, SpError> {
+        this.init_called = true;
+        return Ok(true);
+    }
+
+    fn on_fixed_update(ctx: *SpEngineContext, fixed_dt: f32): void {
+        this.fixed_ticks = this.fixed_ticks + 1;
+    }
+
+    fn on_update(ctx: *SpEngineContext, dt: f32): void {
+        this.update_ticks = this.update_ticks + 1;
+    }
+
+    fn on_render(ctx: *SpEngineContext): void {
+        // Not called in headless mode
+    }
+
+    fn on_shutdown(ctx: *SpEngineContext): void {
+        this.shutdown_called = true;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    mut cfg: SpEngineConfig = sp_config_default();
+    cfg.app_title = "Framework Lifecycle Test";
+    cfg.headless = true;
+    cfg.audio_enabled = false;
+    cfg.console_log = false;
+    cfg.file_log = false;
+    cfg.fixed_dt = (1.0 as f32) / (60.0 as f32);
+
+    mut ctx: SpEngineContext = sp_engine_context_null();
+    mut err: SpError = sp_error_make(sp_err_ok(), "Test", "");
+    if (!sp_engine_init(cfg, ctx, err)) {
+        println("FAIL: sp_engine_init failed on valid headless config");
+        return 1;
+    }
+
+    mut app = new HeadlessTestApp();
+    app.fixed_ticks = 0;
+    app.update_ticks = 0;
+    app.init_called = false;
+    app.shutdown_called = false;
+
+    let init_res = app.on_init(&ctx);
+    let init_err: bool = init_res.is_err();
+    init_res.destroy();
+    if (init_err || !app.init_called) {
+        println("FAIL: app.on_init failed");
+        fails = fails + 1;
+    }
+
+    mut i: i32 = 0;
+    while (i < 60) {
+        let alive: bool = sp_engine_step(ctx, app, (1.0 as f32) / (60.0 as f32));
+        if (!alive) {
+            println("FAIL: sp_engine_step stopped early");
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+
+    if (app.update_ticks != 60) {
+        println("FAIL: expected 60 update ticks");
+        fails = fails + 1;
+    }
+    if (app.fixed_ticks < 59 || app.fixed_ticks > 61) {
+        println("FAIL: expected ~60 fixed ticks");
+        fails = fails + 1;
+    }
+
+    // Exercise framework-owned lightmap & spatial grid lifecycle too
+    mut lm: SpLightmap = sp_lightmap_create(64, 64);
+    sp_lightmap_clear(lm, 0.2 as f32, 0.2 as f32, 0.2 as f32);
+    sp_lightmap_accumulate_simd(lm, SpLight2D {
+        x: 32.0 as f32, y: 32.0 as f32, radius: 24.0 as f32,
+        r: 1.0 as f32, g: 1.0 as f32, b: 1.0 as f32, intensity: 1.0 as f32,
+    });
+    sp_lightmap_destroy(lm);
+
+    mut grid: SpSpatialGrid = sp_spatial_grid_create(256, 256, 64, 8);
+    sp_spatial_grid_insert(grid, 1, sp_aabb_create(10.0 as f32, 10.0 as f32, 20.0 as f32, 20.0 as f32));
+    sp_spatial_grid_destroy(grid);
+
+    app.on_shutdown(&ctx);
+    if (!app.shutdown_called) {
+        println("FAIL: on_shutdown not called");
+        fails = fails + 1;
+    }
+    sp_engine_shutdown(ctx);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: engine lifecycle leaked heap memory");
+        sph_mem_dump_leaks();
+        fails = fails + 1;
+    }
+
+    if (fails == 0) {
+        println("PASS: test_engine_lifecycle (headless 60-step run, zero leaks)");
+        return 0;
+    }
+    return 1;
+}

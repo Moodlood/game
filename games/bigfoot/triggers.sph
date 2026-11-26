@@ -1,0 +1,35 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Level Story Triggers
+// ============================================================================
+
+struct BfTrigger {
+    trigger_type: i32,
+    col: i32,
+    row: i32,
+    is_triggered: bool,
+    message: string,
+}
+
+fn bf_trigger_create(t_type: i32, c: i32, r: i32, msg: string): BfTrigger {
+    return BfTrigger {
+        trigger_type: t_type,
+        col: c,
+        row: r,
+        is_triggered: false,
+        message: msg,
+    };
+}
+
+fn bf_trigger_execute(t: BfTrigger, player_coins: i32): string {
+    if (t.trigger_type == 1) {
+        return "ANCIENT SHRINE: Seek the Golden Sun at the sky citadel!";
+    } else if (t.trigger_type == 2) {
+        return "WARNING: Cavern depth ahead! Beware of lurking Drones & Spikes!";
+    } else if (t.trigger_type == 3) {
+        return "BOSS ARENA: The Sky Knight guards the celestial realm!";
+    }
+    return t.message;
+}
+

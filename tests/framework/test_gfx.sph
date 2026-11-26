@@ -1,0 +1,278 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Phase 3 - Rendering & Graphics Framework
+// Tests Camera2D, TextureManager, ShaderManager, SpriteBatch sorting/culling,
+// CanvasBackend (offscreen pixel verification), GLBackend batching parity,
+// SpRenderAuto fallback, Lighting (SIMD/scalar parity, shadow occlusion,
+// normal-map N.L), Post-FX (vignette/color-grade/bloom), and zero leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, &fails: i32): void {
+    if (!cond) {
+        println(msg);
+        fails = fails + 1;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    // ------------------------------------------------------------------------
+    // 1. SpCamera2D: transforms, zoom, rotation, bounds clamp, trauma shake
+    // ------------------------------------------------------------------------
+    mut cam: SpCamera2D = sp_camera_create(0, 0, 320, 240);
+    sp_camera_set_position(cam, 100.0 as f32, 100.0 as f32);
+    sp_camera_set_zoom(cam, 2.0 as f32);
+    let scr: SpVec2 = sp_camera_world_to_screen(cam, 110.0 as f32, 90.0 as f32);
+    assert_true(sp_approx_eq(scr.x, 180.0 as f32, 0.01 as f32), "FAIL: cam world_to_screen x", fails);
+    assert_true(sp_approx_eq(scr.y, 100.0 as f32, 0.01 as f32), "FAIL: cam world_to_screen y", fails);
+
+    cam.rotation = 0.35 as f32;
+    let scr_rot: SpVec2 = sp_camera_world_to_screen(cam, 125.0 as f32, 72.0 as f32);
+    let wrl_rt: SpVec2 = sp_camera_screen_to_world(cam, scr_rot.x, scr_rot.y);
+    assert_true(sp_approx_eq(wrl_rt.x, 125.0 as f32, 0.05 as f32), "FAIL: cam round-trip x", fails);
+    assert_true(sp_approx_eq(wrl_rt.y, 72.0 as f32, 0.05 as f32), "FAIL: cam round-trip y", fails);
+    cam.rotation = 0.0 as f32;
+
+    sp_camera_set_bounds(cam, 0.0 as f32, 0.0 as f32, 400.0 as f32, 300.0 as f32);
+    sp_camera_follow(cam, 10.0 as f32, 10.0 as f32, 0.0 as f32, 0.016 as f32);
+    // At zoom=2.0 on 320x240, half-view is 80x60 -> clamped min center is (80, 60)
+    assert_true(sp_approx_eq(cam.x, 80.0 as f32, 0.01 as f32), "FAIL: cam bounds clamp x", fails);
+    assert_true(sp_approx_eq(cam.y, 60.0 as f32, 0.01 as f32), "FAIL: cam bounds clamp y", fails);
+
+    sp_camera_add_trauma(cam, 0.8 as f32);
+    sp_camera_update(cam, 0.016 as f32);
+    assert_true(cam.trauma > (0.7 as f32), "FAIL: cam trauma decay", fails);
+    assert_true((sp_abs_f32(cam.shake_offset_x) + sp_abs_f32(cam.shake_offset_y)) > (0.0 as f32), "FAIL: cam shake offset zero", fails);
+    sp_camera_update(cam, 1.0 as f32);
+    assert_true(sp_approx_eq(cam.trauma, 0.0 as f32, 0.001 as f32), "FAIL: cam trauma did not decay to 0", fails);
+
+    // ------------------------------------------------------------------------
+    // 2. SpTextureManager & SpShaderManager
+    // ------------------------------------------------------------------------
+    mut tm: SpTextureManager = sp_tex_mgr_create(16);
+    let t1: i32 = sp_tex_mgr_create_rgba(tm, 8, 8, sp_tex_filter_nearest(), sp_tex_wrap_clamp());
+    let t2: i32 = sp_tex_mgr_create_rgba(tm, 8, 8, sp_tex_filter_linear(), sp_tex_wrap_repeat());
+    assert_true(t1 > 0 && t2 > 0 && t1 != t2, "FAIL: tex_mgr create ids", fails);
+    assert_true(tm.count == 2 && tm.total_bytes == (512 as i64), "FAIL: tex_mgr memory accounting", fails);
+    sp_tex_mgr_fill(tm, t1, sp_col_white());
+    // Put a red pixel in t2 at (0,0) with half alpha
+    sp_tex_mgr_fill(tm, t2, sp_color_to_u32(sp_color(255, 0, 0, 128)));
+
+    mut sm: SpShaderManager = sp_shader_mgr_create(8, false);
+    mut sh_err: SpError = sp_error_make(sp_err_ok(), "Test", "");
+    assert_true(!sp_shader_validate_source("", sh_err), "FAIL: empty shader accepted", fails);
+    assert_true(!sp_shader_validate_source("void foo() {}", sh_err), "FAIL: shader missing main accepted", fails);
+    assert_true(sp_shader_validate_source("void main() {}", sh_err), "FAIL: valid shader rejected", fails);
+    let sh_id: i32 = sp_shader_compile(sm, "basic", "void main() {}", "void main() {}", sh_err);
+    assert_true(sh_id == -1 && sh_err.code == sp_err_unsupported(), "FAIL: headless shader compile expected unsupported", fails);
+
+    // ------------------------------------------------------------------------
+    // 3. SpSpriteBatch culling/sorting + SpCanvasBackend offscreen rendering
+    // ------------------------------------------------------------------------
+    mut cv: SpCanvas = sp_canvas_create_offscreen(128, 128);
+    assert_true(cv.is_valid && cv.owns_pixels, "FAIL: offscreen canvas invalid", fails);
+
+    mut gl_null: SpGLContext = sp_gl_create_null();
+    mut rend = new SpRenderAuto();
+    rend.init(true, &cv, &gl_null, &tm, 128, 128);
+    assert_true(!rend.is_opengl(), "FAIL: SpRenderAuto did not fall back to SoftwareCanvas", fails);
+
+    mut view_cam: SpCamera2D = sp_camera_create(0, 0, 128, 128);
+    rend.set_camera(&view_cam);
+
+    mut batch: SpSpriteBatch = sp_batch_create(64);
+    sp_batch_begin(batch);
+
+    // Submit 3 visible sprites (different layers/textures) + 1 culled offscreen sprite
+    mut s_bg = sp_sprite_make(t1, 0, 0, 8, 8, 16.0 as f32, 16.0 as f32, 16.0 as f32, 16.0 as f32);
+    s_bg.color = sp_col_blue();
+    s_bg.layer = 0;
+
+    mut s_fg = sp_sprite_make(t1, 0, 0, 8, 8, 16.0 as f32, 16.0 as f32, 16.0 as f32, 16.0 as f32);
+    s_fg.color = sp_col_green();
+    s_fg.layer = 1; // drawn AFTER s_bg despite submission order
+
+    mut s_rot = sp_sprite_make(t2, 0, 0, 8, 8, 64.0 as f32, 64.0 as f32, 16.0 as f32, 16.0 as f32);
+    s_rot.pivot_x = 0.5 as f32;
+    s_rot.pivot_y = 0.5 as f32;
+    s_rot.rotation = 0.785 as f32; // 45 deg
+    s_rot.layer = 2;
+
+    let s_off = sp_sprite_make(t1, 0, 0, 8, 8, 500.0 as f32, 500.0 as f32, 16.0 as f32, 16.0 as f32);
+
+    assert_true(sp_batch_submit_culled(batch, s_fg, view_cam), "FAIL: s_fg culled", fails);
+    assert_true(sp_batch_submit_culled(batch, s_bg, view_cam), "FAIL: s_bg culled", fails);
+    assert_true(sp_batch_submit_culled(batch, s_rot, view_cam), "FAIL: s_rot culled", fails);
+    assert_true(!sp_batch_submit_culled(batch, s_off, view_cam), "FAIL: s_off not culled", fails);
+    assert_true(batch.culled_count == 1 && batch.count == 3, "FAIL: batch culled/count mismatch", fails);
+
+    rend.begin_frame(sp_col_black());
+    sp_batch_flush(batch, rend);
+
+    // Also test direct quad, line, circle, and text
+    mut qcmd = sp_quad_cmd(90.0 as f32, 10.0 as f32, 16.0 as f32, 16.0 as f32, sp_col_yellow(), true);
+    rend.draw_quad(&qcmd);
+    mut lcmd = SpRenderLineCmd { x0: 0.0 as f32, y0: 120.0 as f32, x1: 20.0 as f32, y1: 120.0 as f32, thickness: 1.0 as f32, color: sp_col_white(), screen_space: true };
+    rend.draw_line(&lcmd);
+    mut ccmd = SpRenderCircleCmd { cx: 100.0 as f32, cy: 100.0 as f32, radius: 6.0 as f32, color: sp_col_cyan(), filled: true, segments: 16, screen_space: true };
+    rend.draw_circle(&ccmd);
+    mut tcmd = SpRenderTextCmd { x: 4.0 as f32, y: 4.0 as f32, text: "OK", color: sp_col_white(), scale: 1, screen_space: true };
+    rend.draw_text(&tcmd);
+    rend.end_frame();
+
+    // Verify layer sort: s_fg (green) overwrote s_bg (blue) at (20,20)
+    let p_fg: i32 = sp_canvas_get_pixel(cv, 20, 20);
+    assert_true(sp_color_eq(p_fg, sp_col_green()), "FAIL: layer sort order green did not overwrite blue", fails);
+    // Verify rotated semi-transparent red sprite blended over black at (64,64)
+    let p_rot: i32 = sp_canvas_get_pixel(cv, 64, 64);
+    assert_true(((p_rot >> 16) & 255) > 80 && (p_rot & 255) == 0, "FAIL: rotated tinted/blended sprite pixel mismatch", fails);
+    // Verify yellow quad, white line, cyan circle
+    assert_true(sp_color_eq(sp_canvas_get_pixel(cv, 95, 15), sp_col_yellow()), "FAIL: quad pixel mismatch", fails);
+    assert_true(sp_color_eq(sp_canvas_get_pixel(cv, 10, 120), sp_col_white()), "FAIL: line pixel mismatch", fails);
+    assert_true(sp_color_eq(sp_canvas_get_pixel(cv, 100, 100), sp_col_cyan()), "FAIL: circle pixel mismatch", fails);
+
+    mut sw_stats: SpRenderStats = sp_render_stats_zero(0);
+    rend.get_stats(&sw_stats);
+    assert_true(sw_stats.sprites_submitted == 3, "FAIL: sw sprites_submitted != 3", fails);
+    assert_true(sw_stats.quads_submitted == 1, "FAIL: sw quads_submitted != 1", fails);
+    assert_true(sw_stats.lines_submitted == 1, "FAIL: sw lines_submitted != 1", fails);
+    assert_true(sw_stats.circles_submitted == 1, "FAIL: sw circles_submitted != 1", fails);
+
+    // ------------------------------------------------------------------------
+    // 4. OpenGL vs Software Backend Batching Parity Check
+    // ------------------------------------------------------------------------
+    mut gl_be = new SpGLBackend();
+    gl_be.init(&gl_null, &tm, 128, 128);
+    gl_be.set_camera(&view_cam);
+    gl_be.begin_frame(sp_col_black());
+    sp_batch_begin(batch);
+    // Submit 10 sprites sharing texture t1 -> should coalesce into 1 GL batch flush / draw call
+    mut si: i32 = 0;
+    while (si < 10) {
+        sp_batch_submit(batch, sp_sprite_make(t1, 0, 0, 8, 8, (si * 8) as f32, 10.0 as f32, 8.0 as f32, 8.0 as f32));
+        si = si + 1;
+    }
+    sp_batch_flush(batch, gl_be);
+    gl_be.end_frame();
+    mut gl_stats: SpRenderStats = sp_render_stats_zero(0);
+    gl_be.get_stats(&gl_stats);
+    assert_true(gl_stats.sprites_submitted == 10, "FAIL: gl sprites_submitted != 10", fails);
+    assert_true(gl_stats.batch_flushes == 1 && gl_stats.draw_calls == 1, "FAIL: gl batching did not coalesce 10 sprites into 1 draw call", fails);
+
+    // ------------------------------------------------------------------------
+    // 5. Lighting (SIMD vs Scalar parity, Grid Shadow Occlusion, Normal Map) & Post-FX
+    // ------------------------------------------------------------------------
+    mut lm_simd: SpLightmap = sp_lightmap_create(64, 64);
+    mut lm_scal: SpLightmap = sp_lightmap_create(64, 64);
+    sp_lightmap_clear(lm_simd, 0.1 as f32, 0.1 as f32, 0.1 as f32);
+    sp_lightmap_clear(lm_scal, 0.1 as f32, 0.1 as f32, 0.1 as f32);
+
+    let lgt = SpLight2D {
+        x: 32.0 as f32, y: 32.0 as f32, radius: 24.0 as f32,
+        r: 1.0 as f32, g: 0.8 as f32, b: 0.4 as f32, intensity: 1.0 as f32,
+    };
+    sp_lightmap_accumulate_simd(lm_simd, lgt);
+    sp_lightmap_accumulate_scalar(lm_scal, lgt);
+
+    mut max_diff: f32 = 0.0 as f32;
+    unsafe {
+        mut pi: i32 = 0;
+        while (pi < lm_simd.total_pixels) {
+            let off: i64 = (pi * 4) as i64;
+            let dr: f32 = sp_abs_f32(*(((lm_simd.r_buf as i64) + off) as *f32) - *(((lm_scal.r_buf as i64) + off) as *f32));
+            let dg: f32 = sp_abs_f32(*(((lm_simd.g_buf as i64) + off) as *f32) - *(((lm_scal.g_buf as i64) + off) as *f32));
+            let db: f32 = sp_abs_f32(*(((lm_simd.b_buf as i64) + off) as *f32) - *(((lm_scal.b_buf as i64) + off) as *f32));
+            if (dr > max_diff) { max_diff = dr; }
+            if (dg > max_diff) { max_diff = dg; }
+            if (db > max_diff) { max_diff = db; }
+            pi = pi + 1;
+        }
+    }
+    assert_true(max_diff < (0.0001 as f32), "FAIL: SIMD vs scalar lightmap parity > 1e-4", fails);
+
+    // Shadow occlusion test: wall at tile col=2 (x=32..48) blocks light at x=16 from reaching x=52
+    mut grid: SpTileGrid = sp_tile_grid_create(4, 4, 16);
+    sp_tile_grid_set(grid, 2, 1, 1);
+    sp_tile_grid_set(grid, 2, 2, 1);
+    sp_lightmap_clear(lm_simd, 0.0 as f32, 0.0 as f32, 0.0 as f32);
+    mut sh_light: SpLight2DEx = sp_light_ex_point(16.0 as f32, 28.0 as f32, 48.0 as f32, 1.0 as f32);
+    sh_light.cast_shadows = true;
+    mut occ_grid = SpOcclusionGrid { grid: &grid, solid_min: 1, solid_max: 1, layer_mask: -1 };
+    sp_lightmap_accumulate_occluded(&lm_simd, &sh_light, &occ_grid);
+    unsafe {
+        let lit_front: f32 = *(((lm_simd.r_buf as i64) + (((28 * 64 + 24) * 4) as i64)) as *f32);
+        let lit_behind: f32 = *(((lm_simd.r_buf as i64) + (((28 * 64 + 54) * 4) as i64)) as *f32);
+        assert_true(lit_front > (0.5 as f32), "FAIL: unoccluded pixel dark", fails);
+        assert_true(lit_behind < (0.01 as f32), "FAIL: occluded pixel behind wall received light", fails);
+    }
+
+    // Normal-map SIMD pass: right-facing normal (R=255,G=128,B=128) lit from right > lit from left
+    mut ntex: SpTexture = sp_texture_create(16, 16);
+    let nrm_col: i32 = sp_color_to_u32(sp_color(255, 128, 128, 255));
+    sp_texture_clear(ntex, nrm_col);
+    sp_lightmap_clear(lm_simd, 0.0 as f32, 0.0 as f32, 0.0 as f32);
+    mut l_right = SpLight2D { x: 40.0 as f32, y: 24.0 as f32, radius: 40.0 as f32, r: 1.0 as f32, g: 1.0 as f32, b: 1.0 as f32, intensity: 1.0 as f32 };
+    mut n_surf = SpNormalSurface { tex: &ntex, x: 16, y: 16 };
+    sp_lightmap_accumulate_normal_simd(&lm_simd, &l_right, &n_surf);
+    mut val_right: f32 = 0.0 as f32;
+    unsafe { val_right = *(((lm_simd.r_buf as i64) + (((24 * 64 + 24) * 4) as i64)) as *f32); }
+
+    sp_lightmap_clear(lm_simd, 0.0 as f32, 0.0 as f32, 0.0 as f32);
+    mut l_left = SpLight2D { x: 8.0 as f32, y: 24.0 as f32, radius: 40.0 as f32, r: 1.0 as f32, g: 1.0 as f32, b: 1.0 as f32, intensity: 1.0 as f32 };
+    sp_lightmap_accumulate_normal_simd(&lm_simd, &l_left, &n_surf);
+    mut val_left: f32 = 0.0 as f32;
+    unsafe { val_left = *(((lm_simd.r_buf as i64) + (((24 * 64 + 24) * 4) as i64)) as *f32); }
+    assert_true(val_right > (val_left + (0.2 as f32)), "FAIL: normal map N.L did not favor facing light", fails);
+
+    // Post-FX passes on offscreen canvas
+    let gray_col: i32 = sp_color_to_u32(sp_color(200, 200, 200, 255));
+    sp_canvas_clear(cv, gray_col);
+    sp_fx_vignette(cv, 0.8 as f32, 0.5 as f32);
+    let corner_px: i32 = sp_canvas_get_pixel(cv, 2, 2);
+    let center_px: i32 = sp_canvas_get_pixel(cv, 64, 64);
+    assert_true(((corner_px >> 16) & 255) < ((center_px >> 16) & 255), "FAIL: vignette did not darken corners", fails);
+
+    let blk_col: i32 = sp_col_black();
+    let wht_col: i32 = sp_col_white();
+    sp_canvas_clear(cv, blk_col);
+    mut pt32 = SpVec2i { x: 32, y: 32 };
+    sp_canvas_plot(&cv, &pt32, wht_col);
+    sp_fx_bloom(cv, 200, 1.0 as f32);
+    let halo_px: i32 = sp_canvas_get_pixel(cv, 33, 32);
+    assert_true(((halo_px >> 16) & 255) > 0, "FAIL: bloom did not spread glow to neighbor", fails);
+    sp_fx_color_grade(cv, 1.0 as f32, 0.5 as f32, 0.5 as f32, 0.0 as f32);
+    let graded_center: i32 = sp_canvas_get_pixel(cv, 32, 32);
+    assert_true(((graded_center >> 16) & 255) > ((graded_center >> 8) & 255), "FAIL: color grade did not tint red", fails);
+
+    // ------------------------------------------------------------------------
+    // 6. Teardown & Zero Heap Leak Verification
+    // ------------------------------------------------------------------------
+    sp_texture_destroy(ntex);
+    sp_tile_grid_destroy(grid);
+    sp_lightmap_destroy(lm_simd);
+    sp_lightmap_destroy(lm_scal);
+    gl_be.destroy();
+    sp_batch_destroy(batch);
+    rend.destroy();
+    sp_canvas_destroy(cv);
+    sp_shader_mgr_destroy(sm);
+    sp_tex_mgr_destroy(tm);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: test_gfx leaked heap memory");
+        sph_mem_dump_leaks();
+        fails = fails + 1;
+    }
+
+    if (fails == 0) {
+        println("PASS: test_gfx (camera, tex/shader mgr, batching, canvas/GL parity, lighting, post-fx, zero leaks)");
+        return 0;
+    }
+    return 1;
+}
+

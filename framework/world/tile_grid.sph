@@ -1,0 +1,175 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Generic 2D Tile Grid & ASCII Serialization
+// Zero game-specific tile semantics; games define their own tile ID meanings.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../core/fmt.sph";
+
+struct SpTileGrid {
+    cols: i32,
+    rows: i32,
+    tile_size: i32,
+    tiles: *i32,
+}
+
+fn sp_tile_grid_create(cols: i32, rows: i32, tile_size: i32): SpTileGrid {
+    let total: i64 = (cols as i64) * (rows as i64);
+    let mem: *void = sph_alloc(total * (4 as i64));
+    unsafe {
+        let grid = SpTileGrid {
+            cols: cols,
+            rows: rows,
+            tile_size: tile_size,
+            tiles: mem as *i32,
+        };
+        sp_tile_grid_clear(grid, 0);
+        return grid;
+    }
+}
+
+fn sp_tile_grid_destroy(&grid: SpTileGrid): void {
+    unsafe {
+        if ((grid.tiles as i64) != (0 as i64)) {
+            sph_free(grid.tiles as *void);
+            grid.tiles = 0 as *i32;
+        }
+    }
+    grid.cols = 0;
+    grid.rows = 0;
+}
+
+fn sp_tile_grid_in_bounds(grid: SpTileGrid, col: i32, row: i32): bool {
+    return col >= 0 && col < grid.cols && row >= 0 && row < grid.rows;
+}
+
+fn sp_tile_grid_set(grid: SpTileGrid, col: i32, row: i32, tile_id: i32): void {
+    if (sp_tile_grid_in_bounds(grid, col, row)) {
+        unsafe {
+            let idx: i64 = ((row as i64) * (grid.cols as i64)) + (col as i64);
+            let ptr: *i32 = ((grid.tiles as i64) + (idx * (4 as i64))) as *i32;
+            *ptr = tile_id;
+        }
+    }
+}
+
+fn sp_tile_grid_get(grid: SpTileGrid, col: i32, row: i32): i32 {
+    if (sp_tile_grid_in_bounds(grid, col, row)) {
+        unsafe {
+            let idx: i64 = ((row as i64) * (grid.cols as i64)) + (col as i64);
+            let ptr: *i32 = ((grid.tiles as i64) + (idx * (4 as i64))) as *i32;
+            return *ptr;
+        }
+    }
+    return 0;
+}
+
+fn sp_tile_grid_clear(grid: SpTileGrid, tile_id: i32): void {
+    mut r: i32 = 0;
+    while (r < grid.rows) {
+        mut c: i32 = 0;
+        while (c < grid.cols) {
+            sp_tile_grid_set(grid, c, r, tile_id);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+}
+
+// 4-bit cardinal neighbor auto-tile bitmask (North=1, East=2, South=4, West=8)
+// Considers any tile ID inside [solid_min, solid_max] as connected terrain.
+fn sp_tile_grid_auto_mask_4bit(grid: SpTileGrid, col: i32, row: i32, solid_min: i32, solid_max: i32): i32 {
+    mut mask: i32 = 0;
+    if (row > 0) {
+        let tn: i32 = sp_tile_grid_get(grid, col, row - 1);
+        if (tn >= solid_min && tn <= solid_max) { mask = mask | 1; }
+    }
+    if (col < (grid.cols - 1)) {
+        let te: i32 = sp_tile_grid_get(grid, col + 1, row);
+        if (te >= solid_min && te <= solid_max) { mask = mask | 2; }
+    }
+    if (row < (grid.rows - 1)) {
+        let ts: i32 = sp_tile_grid_get(grid, col, row + 1);
+        if (ts >= solid_min && ts <= solid_max) { mask = mask | 4; }
+    }
+    if (col > 0) {
+        let tw: i32 = sp_tile_grid_get(grid, col - 1, row);
+        if (tw >= solid_min && tw <= solid_max) { mask = mask | 8; }
+    }
+    return mask;
+}
+
+// Zero-string-leak ASCII grid serialization (tile IDs 0..9 per character)
+fn sp_tile_grid_save_ascii(grid: SpTileGrid, path: string): bool {
+    mut row_buf: SpFmtBuf = sp_fmt_create((grid.cols as i64) + (16 as i64));
+    unsafe {
+        let f: *void = fopen(path, "wb");
+        if ((f as i64) == (0 as i64)) {
+            sp_fmt_destroy(row_buf);
+            return false;
+        }
+        mut r: i32 = 0;
+        while (r < grid.rows) {
+            sp_fmt_reset(row_buf);
+            mut c: i32 = 0;
+            while (c < grid.cols) {
+                let t: i32 = sp_tile_grid_get(grid, c, r);
+                mut digit: i32 = 48; // '0'
+                if (t >= 0 && t <= 9) {
+                    digit = 48 + t;
+                }
+                sp_fmt_push_byte(row_buf, digit);
+                c = c + 1;
+            }
+            sp_fmt_push_byte(row_buf, 10); // '\n'
+            fwrite(row_buf.ptr as *void, 1 as i64, row_buf.len, f);
+            r = r + 1;
+        }
+        fclose(f);
+    }
+    sp_fmt_destroy(row_buf);
+    return true;
+}
+
+fn sp_tile_grid_step_ascii(grid: SpTileGrid, ch: i32, &col: i32, &row: i32): void {
+    if (ch == 10) {
+        row = row + 1;
+        col = 0;
+        return;
+    }
+    if (ch == 13) {
+        return;
+    }
+    if (col < grid.cols) {
+        mut t: i32 = 0;
+        if (ch >= 48 && ch <= 57) {
+            t = ch - 48;
+        }
+        sp_tile_grid_set(grid, col, row, t);
+        col = col + 1;
+    }
+}
+
+fn sp_tile_grid_load_ascii(grid: SpTileGrid, path: string): bool {
+    if (sph_file_exists(path) == 0) {
+        return false;
+    }
+    let content: string = sph_file_read(path);
+    let len: i64 = sph_string_len(content);
+    if (len == (0 as i64)) {
+        return false;
+    }
+
+    mut col: i32 = 0;
+    mut row: i32 = 0;
+    mut i: i64 = 0 as i64;
+    while (i < len && row < grid.rows) {
+        let ch: i32 = sph_string_char_at(content, i);
+        sp_tile_grid_step_ascii(grid, ch, col, row);
+        i = i + (1 as i64);
+    }
+    return true;
+}
+

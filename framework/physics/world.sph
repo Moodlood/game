@@ -1,0 +1,879 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - 2D Physics World, Rigid Bodies & Solver
+// Manages generational SpRigidBody2D handles, 32-layer collision matrix,
+// unbounded SpSpatialHash broadphase, sequential-impulse contact & joint
+// solver, and Enter/Stay/Exit collision & trigger event emission.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../scene/object.sph";
+import "../scene/events.sph";
+import "aabb.sph";
+import "shapes.sph";
+import "spatial_hash.sph";
+import "narrowphase.sph";
+
+fn sp_rb_static(): i32    { return 0; }
+fn sp_rb_dynamic(): i32   { return 1; }
+fn sp_rb_kinematic(): i32 { return 2; }
+
+fn sp_joint_none(): i32     { return -1; }
+fn sp_joint_distance(): i32 { return 0; }
+fn sp_joint_revolute(): i32 { return 1; }
+fn sp_joint_spring(): i32   { return 2; }
+fn sp_joint_fixed(): i32    { return 3; }
+
+struct SpBodyId {
+    index: i32,
+    generation: i32,
+}
+
+struct SpJointId {
+    index: i32,
+    generation: i32,
+}
+
+fn sp_body_id_null(): SpBodyId   { return SpBodyId { index: -1, generation: 0 }; }
+fn sp_joint_id_null(): SpJointId { return SpJointId { index: -1, generation: 0 }; }
+
+struct SpRigidBodyDesc {
+    kind: i32,
+    x: f32,
+    y: f32,
+    rotation: f32,
+    mass: f32,
+    friction: f32,
+    restitution: f32,
+    gravity_scale: f32,
+    linear_damping: f32,
+    angular_damping: f32,
+    layer: i32,
+    mask_bits: i32,
+    is_trigger: bool,
+    fixed_rotation: bool,
+}
+
+fn sp_rb_desc_default(kind: i32, x: f32, y: f32): SpRigidBodyDesc {
+    return SpRigidBodyDesc {
+        kind: kind,
+        x: x,
+        y: y,
+        rotation: 0.0 as f32,
+        mass: 1.0 as f32,
+        friction: 0.3 as f32,
+        restitution: 0.1 as f32,
+        gravity_scale: 1.0 as f32,
+        linear_damping: 0.02 as f32,
+        angular_damping: 0.05 as f32,
+        layer: 0,
+        mask_bits: -1,
+        is_trigger: false,
+        fixed_rotation: false,
+    };
+}
+
+struct SpRigidBody2D {
+    index: i32,
+    generation: i32,
+    used: bool,
+    active: bool,
+    entity_index: i32,
+    entity_gen: i32,
+    user_tag: i32,
+
+    kind: i32,
+    x: f32,
+    y: f32,
+    rotation: f32,
+    vel_x: f32,
+    vel_y: f32,
+    angular_vel: f32,
+    force_x: f32,
+    force_y: f32,
+    torque: f32,
+
+    mass: f32,
+    inv_mass: f32,
+    inertia: f32,
+    inv_inertia: f32,
+    linear_damping: f32,
+    angular_damping: f32,
+    friction: f32,
+    restitution: f32,
+    gravity_scale: f32,
+
+    layer: i32,
+    mask_bits: i32,
+    is_trigger: bool,
+    fixed_rotation: bool,
+
+    shape: SpShape2D,
+    aabb: SpAABB,
+}
+
+struct SpJointSlot {
+    index: i32,
+    generation: i32,
+    used: bool,
+    kind: i32,
+    body_a_idx: i32,
+    body_a_gen: i32,
+    body_b_idx: i32,
+    body_b_gen: i32,
+    local_ax: f32,
+    local_ay: f32,
+    local_bx: f32,
+    local_by: f32,
+    rest_length: f32,
+    stiffness: f32,
+    damping: f32,
+    ref_angle: f32,
+    collide_connected: bool,
+}
+
+struct SpContactPair {
+    idx_a: i32,
+    gen_a: i32,
+    idx_b: i32,
+    gen_b: i32,
+    is_trigger: bool,
+}
+
+struct SpPhysicsWorld {
+    gravity_x: f32,
+    gravity_y: f32,
+    fixed_dt: f32,
+    accumulator: f32,
+    max_substeps: i32,
+    velocity_iters: i32,
+    position_iters: i32,
+
+    bodies: *SpRigidBody2D,
+    body_cap: i32,
+    body_count: i32,
+
+    joints: *SpJointSlot,
+    joint_cap: i32,
+    joint_count: i32,
+
+    layer_matrix: *i32,     // 32 x i32 bitmasks
+    broadphase: *SpSpatialHash,
+    query_buf: *i32,
+    query_cap: i32,
+
+    prev_pairs: *SpContactPair,
+    prev_pair_count: i32,
+    curr_pairs: *SpContactPair,
+    curr_pair_count: i32,
+    pair_cap: i32,
+
+    event_bus: *SpEventBus,
+}
+
+fn sp_phys_world_create(gx: f32, gy: f32, max_bodies: i32): SpPhysicsWorld {
+    mut bcap: i32 = max_bodies;
+    if (bcap < 64) { bcap = 64; }
+    let jcap: i32 = bcap;
+    let pcap: i32 = bcap * 4;
+    let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+    let jsz: i64 = sizeof(SpJointSlot) as i64;
+    let psz: i64 = sizeof(SpContactPair) as i64;
+
+    unsafe {
+        let bmem: *SpRigidBody2D = sph_alloc((bcap as i64) * bsz) as *SpRigidBody2D;
+        let jmem: *SpJointSlot = sph_alloc((jcap as i64) * jsz) as *SpJointSlot;
+        let lmat: *i32 = sph_alloc((32 as i64) * (4 as i64)) as *i32;
+        let qbuf: *i32 = sph_alloc((bcap as i64) * (4 as i64)) as *i32;
+        let pp: *SpContactPair = sph_alloc((pcap as i64) * psz) as *SpContactPair;
+        let cp: *SpContactPair = sph_alloc((pcap as i64) * psz) as *SpContactPair;
+
+        let bp: *SpSpatialHash = sph_alloc(sizeof(SpSpatialHash) as i64) as *SpSpatialHash;
+        let sh_val: SpSpatialHash = sp_spatial_hash_create(64.0 as f32, 1024, bcap * 4, bcap);
+        memcpy(bp as *void, (&sh_val) as *void, sizeof(SpSpatialHash) as i64);
+
+        mut i: i32 = 0;
+        while (i < bcap) {
+            let rp: *SpRigidBody2D = ((bmem as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+            (*rp).index = i;
+            (*rp).generation = 1;
+            (*rp).used = false;
+            (*rp).active = false;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < jcap) {
+            let jp: *SpJointSlot = ((jmem as i64) + ((i as i64) * jsz)) as *SpJointSlot;
+            (*jp).index = i;
+            (*jp).generation = 1;
+            (*jp).used = false;
+            (*jp).kind = sp_joint_none();
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 32) {
+            *(((lmat as i64) + ((i * 4) as i64)) as *i32) = -1;
+            i = i + 1;
+        }
+
+        return SpPhysicsWorld {
+            gravity_x: gx,
+            gravity_y: gy,
+            fixed_dt: (1.0 as f32) / (60.0 as f32),
+            accumulator: 0.0 as f32,
+            max_substeps: 4,
+            velocity_iters: 6,
+            position_iters: 3,
+            bodies: bmem,
+            body_cap: bcap,
+            body_count: 0,
+            joints: jmem,
+            joint_cap: jcap,
+            joint_count: 0,
+            layer_matrix: lmat,
+            broadphase: bp,
+            query_buf: qbuf,
+            query_cap: bcap,
+            prev_pairs: pp,
+            prev_pair_count: 0,
+            curr_pairs: cp,
+            curr_pair_count: 0,
+            pair_cap: pcap,
+            event_bus: 0 as *SpEventBus,
+        };
+    }
+}
+
+fn sp_phys_world_destroy(&w: SpPhysicsWorld): void {
+    unsafe {
+        if ((w.broadphase as i64) != (0 as i64)) {
+            sp_spatial_hash_destroy_ptr(w.broadphase);
+            sph_free(w.broadphase as *void);
+            w.broadphase = 0 as *SpSpatialHash;
+        }
+        if ((w.bodies as i64) != (0 as i64)) { sph_free(w.bodies as *void); w.bodies = 0 as *SpRigidBody2D; }
+        if ((w.joints as i64) != (0 as i64)) { sph_free(w.joints as *void); w.joints = 0 as *SpJointSlot; }
+        if ((w.layer_matrix as i64) != (0 as i64)) { sph_free(w.layer_matrix as *void); w.layer_matrix = 0 as *i32; }
+        if ((w.query_buf as i64) != (0 as i64)) { sph_free(w.query_buf as *void); w.query_buf = 0 as *i32; }
+        if ((w.prev_pairs as i64) != (0 as i64)) { sph_free(w.prev_pairs as *void); w.prev_pairs = 0 as *SpContactPair; }
+        if ((w.curr_pairs as i64) != (0 as i64)) { sph_free(w.curr_pairs as *void); w.curr_pairs = 0 as *SpContactPair; }
+    }
+    w.body_count = 0;
+    w.joint_count = 0;
+}
+
+fn sp_phys_set_event_bus(&w: SpPhysicsWorld, bus: *SpEventBus): void {
+    w.event_bus = bus;
+}
+
+fn sp_phys_set_layer_collision(w: *SpPhysicsWorld, layer_a: i32, layer_b: i32, enabled: bool): void {
+    if (layer_a < 0 || layer_a >= 32 || layer_b < 0 || layer_b >= 32) { return; }
+    unsafe {
+        if ((w as i64) == (0 as i64) || ((*w).layer_matrix as i64) == (0 as i64)) { return; }
+        let pa: *i32 = (((*w).layer_matrix as i64) + ((layer_a * 4) as i64)) as *i32;
+        let pb: *i32 = (((*w).layer_matrix as i64) + ((layer_b * 4) as i64)) as *i32;
+        let bit_b: i32 = 1 << layer_b;
+        let bit_a: i32 = 1 << layer_a;
+        if (enabled) {
+            *pa = (*pa) | bit_b;
+            *pb = (*pb) | bit_a;
+        } else {
+            *pa = (*pa) & (~bit_b);
+            *pb = (*pb) & (~bit_a);
+        }
+    }
+}
+
+fn sp_phys_layers_can_collide(w: *SpPhysicsWorld, a: *SpRigidBody2D, b: *SpRigidBody2D): bool {
+    unsafe {
+        let la: i32 = (*a).layer;
+        let lb: i32 = (*b).layer;
+        if (la < 0 || la >= 32 || lb < 0 || lb >= 32) { return false; }
+        let row_a: i32 = *(((((*w).layer_matrix) as i64) + ((la * 4) as i64)) as *i32);
+        if ((row_a & (1 << lb)) == 0) { return false; }
+        if (((*a).mask_bits & (1 << lb)) == 0) { return false; }
+        if (((*b).mask_bits & (1 << la)) == 0) { return false; }
+        return true;
+    }
+}
+
+fn sp_phys_get_body(w: *SpPhysicsWorld, id: SpBodyId): *SpRigidBody2D {
+    unsafe {
+        if ((w as i64) == (0 as i64) || id.index < 0 || id.index >= (*w).body_cap) {
+            return 0 as *SpRigidBody2D;
+        }
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((id.index as i64) * bsz)) as *SpRigidBody2D;
+        if (!(*bp).used || (*bp).generation != id.generation) {
+            return 0 as *SpRigidBody2D;
+        }
+        return bp;
+    }
+}
+
+fn sp_phys_body_sync_aabb(bp: *SpRigidBody2D): void {
+    unsafe {
+        mut pose = SpPose2D { x: (*bp).x, y: (*bp).y, rot: (*bp).rotation };
+        let ab: SpAABB = sp_shape_compute_aabb(&((*bp).shape), &pose);
+        (*bp).aabb.min_x = ab.min_x;
+        (*bp).aabb.min_y = ab.min_y;
+        (*bp).aabb.max_x = ab.max_x;
+        (*bp).aabb.max_y = ab.max_y;
+    }
+}
+
+fn sp_phys_create_body(w: *SpPhysicsWorld, desc: *SpRigidBodyDesc, shape: *SpShape2D): SpBodyId {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (desc as i64) == (0 as i64) || (shape as i64) == (0 as i64)) {
+            return sp_body_id_null();
+        }
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        mut i: i32 = 0;
+        while (i < (*w).body_cap) {
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+            if (!(*bp).used) {
+                (*bp).used = true;
+                (*bp).active = true;
+                (*bp).entity_index = -1;
+                (*bp).entity_gen = 0;
+                (*bp).user_tag = 0;
+                (*bp).kind = (*desc).kind;
+                (*bp).x = (*desc).x;
+                (*bp).y = (*desc).y;
+                (*bp).rotation = (*desc).rotation;
+                (*bp).vel_x = 0.0 as f32;
+                (*bp).vel_y = 0.0 as f32;
+                (*bp).angular_vel = 0.0 as f32;
+                (*bp).force_x = 0.0 as f32;
+                (*bp).force_y = 0.0 as f32;
+                (*bp).torque = 0.0 as f32;
+
+                memcpy((&((*bp).shape)) as *void, shape as *void, sizeof(SpShape2D) as i64);
+
+                if ((*desc).kind == sp_rb_dynamic() && (*desc).mass > (0.0 as f32)) {
+                    (*bp).mass = (*desc).mass;
+                    (*bp).inv_mass = (1.0 as f32) / (*desc).mass;
+                    if ((*desc).fixed_rotation) {
+                        (*bp).inertia = 0.0 as f32;
+                        (*bp).inv_inertia = 0.0 as f32;
+                    } else {
+                        let inert: f32 = sp_shape_compute_inertia(shape, (*desc).mass);
+                        (*bp).inertia = inert;
+                        if (inert > sp_epsilon()) { (*bp).inv_inertia = (1.0 as f32) / inert; }
+                        else { (*bp).inv_inertia = 0.0 as f32; }
+                    }
+                } else {
+                    (*bp).mass = 0.0 as f32;
+                    (*bp).inv_mass = 0.0 as f32;
+                    (*bp).inertia = 0.0 as f32;
+                    (*bp).inv_inertia = 0.0 as f32;
+                }
+
+                (*bp).linear_damping = (*desc).linear_damping;
+                (*bp).angular_damping = (*desc).angular_damping;
+                (*bp).friction = (*desc).friction;
+                (*bp).restitution = (*desc).restitution;
+                (*bp).gravity_scale = (*desc).gravity_scale;
+                (*bp).layer = sp_clamp_i32((*desc).layer, 0, 31);
+                (*bp).mask_bits = (*desc).mask_bits;
+                (*bp).is_trigger = (*desc).is_trigger;
+                (*bp).fixed_rotation = (*desc).fixed_rotation;
+
+                sp_phys_body_sync_aabb(bp);
+                (*w).body_count = (*w).body_count + 1;
+                return SpBodyId { index: (*bp).index, generation: (*bp).generation };
+            }
+            i = i + 1;
+        }
+    }
+    return sp_body_id_null();
+}
+
+fn sp_phys_destroy_body(w: *SpPhysicsWorld, id: SpBodyId): bool {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64)) { return false; }
+        (*bp).used = false;
+        (*bp).active = false;
+        (*bp).generation = (*bp).generation + 1;
+        (*w).body_count = (*w).body_count - 1;
+    }
+    return true;
+}
+
+fn sp_phys_apply_force(w: *SpPhysicsWorld, id: SpBodyId, f: SpVec2): void {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64) || (*bp).kind != sp_rb_dynamic()) { return; }
+        (*bp).force_x = (*bp).force_x + f.x;
+        (*bp).force_y = (*bp).force_y + f.y;
+    }
+}
+
+fn sp_phys_apply_impulse(w: *SpPhysicsWorld, id: SpBodyId, imp: SpVec2): void {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64) || (*bp).kind != sp_rb_dynamic()) { return; }
+        (*bp).vel_x = (*bp).vel_x + imp.x * (*bp).inv_mass;
+        (*bp).vel_y = (*bp).vel_y + imp.y * (*bp).inv_mass;
+    }
+}
+
+fn sp_phys_apply_torque(w: *SpPhysicsWorld, id: SpBodyId, torque: f32): void {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64) || (*bp).kind != sp_rb_dynamic() || (*bp).fixed_rotation) { return; }
+        (*bp).torque = (*bp).torque + torque;
+    }
+}
+
+fn sp_phys_apply_angular_impulse(w: *SpPhysicsWorld, id: SpBodyId, impulse: f32): void {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64) || (*bp).kind != sp_rb_dynamic() || (*bp).fixed_rotation) { return; }
+        (*bp).angular_vel = (*bp).angular_vel + impulse * (*bp).inv_inertia;
+    }
+}
+
+fn sp_phys_pair_exists(pairs: *SpContactPair, count: i32, ia: i32, ga: i32, ib: i32, gb: i32): bool {
+    let psz: i64 = sizeof(SpContactPair) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < count) {
+            let p: *SpContactPair = ((pairs as i64) + ((i as i64) * psz)) as *SpContactPair;
+            if ((*p).idx_a == ia && (*p).gen_a == ga && (*p).idx_b == ib && (*p).gen_b == gb) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn sp_phys_record_pair(w: *SpPhysicsWorld, ba: *SpRigidBody2D, bb: *SpRigidBody2D, is_trig: bool): void {
+    unsafe {
+        let ia: i32 = (*ba).index; let ga: i32 = (*ba).generation;
+        let ib: i32 = (*bb).index; let gb: i32 = (*bb).generation;
+        if (sp_phys_pair_exists((*w).curr_pairs, (*w).curr_pair_count, ia, ga, ib, gb)) {
+            return;
+        }
+        if ((*w).curr_pair_count >= (*w).pair_cap) { return; }
+        let psz: i64 = sizeof(SpContactPair) as i64;
+        let dst: *SpContactPair = (((*w).curr_pairs as i64) + (((*w).curr_pair_count as i64) * psz)) as *SpContactPair;
+        (*dst).idx_a = ia;
+        (*dst).gen_a = ga;
+        (*dst).idx_b = ib;
+        (*dst).gen_b = gb;
+        (*dst).is_trigger = is_trig;
+        (*w).curr_pair_count = (*w).curr_pair_count + 1;
+    }
+}
+
+fn sp_phys_emit_pair_events(w: *SpPhysicsWorld): void {
+    unsafe {
+        if (((*w).event_bus as i64) == (0 as i64)) {
+            // Swap curr -> prev and reset
+            let tmp: *SpContactPair = (*w).prev_pairs;
+            (*w).prev_pairs = (*w).curr_pairs;
+            (*w).prev_pair_count = (*w).curr_pair_count;
+            (*w).curr_pairs = tmp;
+            (*w).curr_pair_count = 0;
+            return;
+        }
+
+        let psz: i64 = sizeof(SpContactPair) as i64;
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+
+        // Enter & Stay
+        mut i: i32 = 0;
+        while (i < (*w).curr_pair_count) {
+            let cp: *SpContactPair = (((*w).curr_pairs as i64) + ((i as i64) * psz)) as *SpContactPair;
+            let existed: bool = sp_phys_pair_exists((*w).prev_pairs, (*w).prev_pair_count, (*cp).idx_a, (*cp).gen_a, (*cp).idx_b, (*cp).gen_b);
+            let ba: *SpRigidBody2D = (((*w).bodies as i64) + (((*cp).idx_a as i64) * bsz)) as *SpRigidBody2D;
+            let bb: *SpRigidBody2D = (((*w).bodies as i64) + (((*cp).idx_b as i64) * bsz)) as *SpRigidBody2D;
+            let sa = SpEntityId { index: (*ba).entity_index, generation: (*ba).entity_gen };
+            let sb = SpEntityId { index: (*bb).entity_index, generation: (*bb).entity_gen };
+
+            mut ev_id: i32 = sp_ev_collision_enter();
+            if ((*cp).is_trigger) {
+                if (!existed) {
+                    ev_id = sp_ev_trigger_enter();
+                    mut ev = sp_event_make(ev_id, 0, sa, sb);
+                    ev.i_arg0 = (*cp).idx_a;
+                    ev.i_arg1 = (*cp).idx_b;
+                    sp_event_post_ptr((*w).event_bus, ev);
+                }
+            } else {
+                if (existed) { ev_id = sp_ev_collision_stay(); }
+                mut ev = sp_event_make(ev_id, 0, sa, sb);
+                ev.i_arg0 = (*cp).idx_a;
+                ev.i_arg1 = (*cp).idx_b;
+                sp_event_post_ptr((*w).event_bus, ev);
+            }
+            i = i + 1;
+        }
+
+        // Exit
+        i = 0;
+        while (i < (*w).prev_pair_count) {
+            let pp: *SpContactPair = (((*w).prev_pairs as i64) + ((i as i64) * psz)) as *SpContactPair;
+            if (!sp_phys_pair_exists((*w).curr_pairs, (*w).curr_pair_count, (*pp).idx_a, (*pp).gen_a, (*pp).idx_b, (*pp).gen_b)) {
+                let ba: *SpRigidBody2D = (((*w).bodies as i64) + (((*pp).idx_a as i64) * bsz)) as *SpRigidBody2D;
+                let bb: *SpRigidBody2D = (((*w).bodies as i64) + (((*pp).idx_b as i64) * bsz)) as *SpRigidBody2D;
+                let sa = SpEntityId { index: (*ba).entity_index, generation: (*ba).entity_gen };
+                let sb = SpEntityId { index: (*bb).entity_index, generation: (*bb).entity_gen };
+                mut ev_id: i32 = sp_ev_collision_exit();
+                if ((*pp).is_trigger) { ev_id = sp_ev_trigger_exit(); }
+                mut ev = sp_event_make(ev_id, 0, sa, sb);
+                ev.i_arg0 = (*pp).idx_a;
+                ev.i_arg1 = (*pp).idx_b;
+                sp_event_post_ptr((*w).event_bus, ev);
+            }
+            i = i + 1;
+        }
+
+        let tmp: *SpContactPair = (*w).prev_pairs;
+        (*w).prev_pairs = (*w).curr_pairs;
+        (*w).prev_pair_count = (*w).curr_pair_count;
+        (*w).curr_pairs = tmp;
+        (*w).curr_pair_count = 0;
+    }
+}
+
+fn sp_phys_resolve_contact_vel(ba: *SpRigidBody2D, bb: *SpRigidBody2D, m: *SpContactManifold): void {
+    unsafe {
+        let inv_ma: f32 = (*ba).inv_mass;
+        let inv_mb: f32 = (*bb).inv_mass;
+        let inv_ia: f32 = (*ba).inv_inertia;
+        let inv_ib: f32 = (*bb).inv_inertia;
+        let inv_m_sum: f32 = inv_ma + inv_mb;
+        if (inv_m_sum <= sp_epsilon()) { return; }
+
+        let nx: f32 = (*m).normal_x;
+        let ny: f32 = (*m).normal_y;
+        let rax: f32 = (*m).contact_x - (*ba).x;
+        let ray: f32 = (*m).contact_y - (*ba).y;
+        let rbx: f32 = (*m).contact_x - (*bb).x;
+        let rby: f32 = (*m).contact_y - (*bb).y;
+
+        // Relative velocity at contact point: vB + wB x rB - (vA + wA x rA)
+        let vax: f32 = (*ba).vel_x - (*ba).angular_vel * ray;
+        let vay: f32 = (*ba).vel_y + (*ba).angular_vel * rax;
+        let vbx: f32 = (*bb).vel_x - (*bb).angular_vel * rby;
+        let vby: f32 = (*bb).vel_y + (*bb).angular_vel * rbx;
+        let rvx: f32 = vbx - vax;
+        let rvy: f32 = vby - vay;
+
+        let vel_along_n: f32 = rvx * nx + rvy * ny;
+        if (vel_along_n > (0.0 as f32)) { return; }
+
+        mut e: f32 = sp_min_f32((*ba).restitution, (*bb).restitution);
+        if (sp_abs_f32(vel_along_n) < (15.0 as f32)) { e = 0.0 as f32; }
+
+        let ra_cross_n: f32 = rax * ny - ray * nx;
+        let rb_cross_n: f32 = rbx * ny - rby * nx;
+        let denom_n: f32 = inv_m_sum + (ra_cross_n * ra_cross_n) * inv_ia + (rb_cross_n * rb_cross_n) * inv_ib;
+        if (denom_n <= sp_epsilon()) { return; }
+
+        let jn: f32 = -((1.0 as f32) + e) * vel_along_n / denom_n;
+        let ix: f32 = jn * nx;
+        let iy: f32 = jn * ny;
+
+        (*ba).vel_x = (*ba).vel_x - ix * inv_ma;
+        (*ba).vel_y = (*ba).vel_y - iy * inv_ma;
+        (*ba).angular_vel = (*ba).angular_vel - (rax * iy - ray * ix) * inv_ia;
+
+        (*bb).vel_x = (*bb).vel_x + ix * inv_mb;
+        (*bb).vel_y = (*bb).vel_y + iy * inv_mb;
+        (*bb).angular_vel = (*bb).angular_vel + (rbx * iy - rby * ix) * inv_ib;
+
+        // Coulomb friction impulse
+        let vax2: f32 = (*ba).vel_x - (*ba).angular_vel * ray;
+        let vay2: f32 = (*ba).vel_y + (*ba).angular_vel * rax;
+        let vbx2: f32 = (*bb).vel_x - (*bb).angular_vel * rby;
+        let vby2: f32 = (*bb).vel_y + (*bb).angular_vel * rbx;
+        let rvx2: f32 = vbx2 - vax2;
+        let rvy2: f32 = vby2 - vay2;
+        let vn2: f32 = rvx2 * nx + rvy2 * ny;
+        let tx_raw: f32 = rvx2 - vn2 * nx;
+        let ty_raw: f32 = rvy2 - vn2 * ny;
+        let tlen: f32 = sp_sqrt(tx_raw * tx_raw + ty_raw * ty_raw);
+        if (tlen > sp_epsilon()) {
+            let tx: f32 = tx_raw / tlen;
+            let ty: f32 = ty_raw / tlen;
+            let ra_cross_t: f32 = rax * ty - ray * tx;
+            let rb_cross_t: f32 = rbx * ty - rby * tx;
+            let denom_t: f32 = inv_m_sum + (ra_cross_t * ra_cross_t) * inv_ia + (rb_cross_t * rb_cross_t) * inv_ib;
+            if (denom_t > sp_epsilon()) {
+                let mu: f32 = sp_sqrt((*ba).friction * (*bb).friction);
+                let jt: f32 = sp_clamp_f32(-(rvx2 * tx + rvy2 * ty) / denom_t, -jn * mu, jn * mu);
+                let fx: f32 = jt * tx;
+                let fy: f32 = jt * ty;
+                (*ba).vel_x = (*ba).vel_x - fx * inv_ma;
+                (*ba).vel_y = (*ba).vel_y - fy * inv_ma;
+                (*ba).angular_vel = (*ba).angular_vel - (rax * fy - ray * fx) * inv_ia;
+                (*bb).vel_x = (*bb).vel_x + fx * inv_mb;
+                (*bb).vel_y = (*bb).vel_y + fy * inv_mb;
+                (*bb).angular_vel = (*bb).angular_vel + (rbx * fy - rby * fx) * inv_ib;
+            }
+        }
+    }
+}
+
+fn sp_phys_correct_position(ba: *SpRigidBody2D, bb: *SpRigidBody2D, m: *SpContactManifold): void {
+    unsafe {
+        let inv_m_sum: f32 = (*ba).inv_mass + (*bb).inv_mass;
+        if (inv_m_sum <= sp_epsilon()) { return; }
+        let slop: f32 = 0.05 as f32;
+        let pct: f32 = 0.45 as f32;
+        let corr: f32 = (sp_max_f32(0.0 as f32, (*m).penetration - slop) / inv_m_sum) * pct;
+        if (corr <= (0.0 as f32)) { return; }
+        let cx: f32 = corr * (*m).normal_x;
+        let cy: f32 = corr * (*m).normal_y;
+        (*ba).x = (*ba).x - cx * (*ba).inv_mass;
+        (*ba).y = (*ba).y - cy * (*ba).inv_mass;
+        (*bb).x = (*bb).x + cx * (*bb).inv_mass;
+        (*bb).y = (*bb).y + cy * (*bb).inv_mass;
+    }
+}
+
+fn sp_phys_joint_world_anchor(b: *SpRigidBody2D, lx: f32, ly: f32): SpVec2 {
+    unsafe {
+        let c: f32 = sp_cos((*b).rotation);
+        let sn: f32 = sp_sin((*b).rotation);
+        return SpVec2 {
+            x: (*b).x + (lx * c - ly * sn),
+            y: (*b).y + (lx * sn + ly * c),
+        };
+    }
+}
+
+fn sp_phys_solve_joints(w: *SpPhysicsWorld, dt: f32): void {
+    unsafe {
+        let jsz: i64 = sizeof(SpJointSlot) as i64;
+        mut i: i32 = 0;
+        while (i < (*w).joint_cap) {
+            let jp: *SpJointSlot = (((*w).joints as i64) + ((i as i64) * jsz)) as *SpJointSlot;
+            if ((*jp).used) {
+                let ba: *SpRigidBody2D = sp_phys_get_body(w, SpBodyId { index: (*jp).body_a_idx, generation: (*jp).body_a_gen });
+                let bb: *SpRigidBody2D = sp_phys_get_body(w, SpBodyId { index: (*jp).body_b_idx, generation: (*jp).body_b_gen });
+                if ((ba as i64) != (0 as i64) && (bb as i64) != (0 as i64)) {
+                    let inv_ma: f32 = (*ba).inv_mass;
+                    let inv_mb: f32 = (*bb).inv_mass;
+                    let inv_m_sum: f32 = inv_ma + inv_mb;
+                    if (inv_m_sum > sp_epsilon()) {
+                        let pa: SpVec2 = sp_phys_joint_world_anchor(ba, (*jp).local_ax, (*jp).local_ay);
+                        let pb: SpVec2 = sp_phys_joint_world_anchor(bb, (*jp).local_bx, (*jp).local_by);
+                        let dx: f32 = pb.x - pa.x;
+                        let dy: f32 = pb.y - pa.y;
+                        let dist: f32 = sp_sqrt(dx * dx + dy * dy);
+                        let k: i32 = (*jp).kind;
+
+                        if (k == sp_joint_spring()) {
+                            // Hooke's law + velocity damping along spring axis
+                            if (dist > sp_epsilon()) {
+                                let nx: f32 = dx / dist;
+                                let ny: f32 = dy / dist;
+                                let stretch: f32 = dist - (*jp).rest_length;
+                                let rvx: f32 = (*bb).vel_x - (*ba).vel_x;
+                                let rvy: f32 = (*bb).vel_y - (*ba).vel_y;
+                                let rel_v: f32 = rvx * nx + rvy * ny;
+                                let f_mag: f32 = ((*jp).stiffness * stretch + (*jp).damping * rel_v) * dt;
+                                (*ba).vel_x = (*ba).vel_x + nx * f_mag * inv_ma;
+                                (*ba).vel_y = (*ba).vel_y + ny * f_mag * inv_ma;
+                                (*bb).vel_x = (*bb).vel_x - nx * f_mag * inv_mb;
+                                (*bb).vel_y = (*bb).vel_y - ny * f_mag * inv_mb;
+                            }
+                        } else if (k == sp_joint_distance()) {
+                            if (dist > sp_epsilon()) {
+                                let nx: f32 = dx / dist;
+                                let ny: f32 = dy / dist;
+                                let err: f32 = dist - (*jp).rest_length;
+                                let rvx: f32 = (*bb).vel_x - (*ba).vel_x;
+                                let rvy: f32 = (*bb).vel_y - (*ba).vel_y;
+                                let bias: f32 = (0.2 as f32) * err / sp_max_f32(dt, 0.0001 as f32);
+                                let imp: f32 = -((rvx * nx + rvy * ny) + bias) / inv_m_sum;
+                                (*ba).vel_x = (*ba).vel_x - nx * imp * inv_ma;
+                                (*ba).vel_y = (*ba).vel_y - ny * imp * inv_ma;
+                                (*bb).vel_x = (*bb).vel_x + nx * imp * inv_mb;
+                                (*bb).vel_y = (*bb).vel_y + ny * imp * inv_mb;
+                            }
+                        } else if (k == sp_joint_revolute() || k == sp_joint_fixed()) {
+                            let bias_x: f32 = (0.35 as f32) * dx / sp_max_f32(dt, 0.0001 as f32);
+                            let bias_y: f32 = (0.35 as f32) * dy / sp_max_f32(dt, 0.0001 as f32);
+                            let rvx: f32 = (*bb).vel_x - (*ba).vel_x;
+                            let rvy: f32 = (*bb).vel_y - (*ba).vel_y;
+                            let ix: f32 = -(rvx - bias_x) / inv_m_sum;
+                            let iy: f32 = -(rvy - bias_y) / inv_m_sum;
+                            (*ba).vel_x = (*ba).vel_x - ix * inv_ma;
+                            (*ba).vel_y = (*ba).vel_y - iy * inv_ma;
+                            (*bb).vel_x = (*bb).vel_x + ix * inv_mb;
+                            (*bb).vel_y = (*bb).vel_y + iy * inv_mb;
+
+                            if (k == sp_joint_fixed()) {
+                                let inv_i_sum: f32 = (*ba).inv_inertia + (*bb).inv_inertia;
+                                if (inv_i_sum > sp_epsilon()) {
+                                    let ang_err: f32 = ((*bb).rotation - (*ba).rotation) - (*jp).ref_angle;
+                                    let ang_bias: f32 = (0.3 as f32) * ang_err / sp_max_f32(dt, 0.0001 as f32);
+                                    let rw: f32 = (*bb).angular_vel - (*ba).angular_vel;
+                                    let iw: f32 = -(rw + ang_bias) / inv_i_sum;
+                                    (*ba).angular_vel = (*ba).angular_vel - iw * (*ba).inv_inertia;
+                                    (*bb).angular_vel = (*bb).angular_vel + iw * (*bb).inv_inertia;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_phys_step_single(w: *SpPhysicsWorld, dt: f32): void {
+    unsafe {
+        if ((w as i64) == (0 as i64) || dt <= (0.0 as f32)) { return; }
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+
+        // 1. Integrate forces -> velocities, clear accumulators, rebuild broadphase
+        sp_spatial_hash_clear_ptr((*w).broadphase);
+        mut i: i32 = 0;
+        while (i < (*w).body_cap) {
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active) {
+                if ((*bp).kind == sp_rb_dynamic()) {
+                    let ax: f32 = (*bp).force_x * (*bp).inv_mass + (*w).gravity_x * (*bp).gravity_scale;
+                    let ay: f32 = (*bp).force_y * (*bp).inv_mass + (*w).gravity_y * (*bp).gravity_scale;
+                    (*bp).vel_x = (*bp).vel_x + ax * dt;
+                    (*bp).vel_y = (*bp).vel_y + ay * dt;
+                    if (!(*bp).fixed_rotation) {
+                        (*bp).angular_vel = (*bp).angular_vel + ((*bp).torque * (*bp).inv_inertia) * dt;
+                    }
+                    let ldamp: f32 = sp_max_f32(0.0 as f32, (1.0 as f32) - (*bp).linear_damping * dt);
+                    let adamp: f32 = sp_max_f32(0.0 as f32, (1.0 as f32) - (*bp).angular_damping * dt);
+                    (*bp).vel_x = (*bp).vel_x * ldamp;
+                    (*bp).vel_y = (*bp).vel_y * ldamp;
+                    (*bp).angular_vel = (*bp).angular_vel * adamp;
+                }
+                (*bp).force_x = 0.0 as f32;
+                (*bp).force_y = 0.0 as f32;
+                (*bp).torque = 0.0 as f32;
+
+                sp_phys_body_sync_aabb(bp);
+                sp_spatial_hash_insert((*w).broadphase, i, &((*bp).aabb));
+            }
+            i = i + 1;
+        }
+
+        // 2. Sequential impulse velocity iterations (joints + contacts)
+        mut iter: i32 = 0;
+        while (iter < (*w).velocity_iters) {
+            sp_phys_solve_joints(w, dt);
+            i = 0;
+            while (i < (*w).body_cap) {
+                let ba: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+                if ((*ba).used && (*ba).active) {
+                    mut qout = SpHashQueryOut { ids: (*w).query_buf, max_out: (*w).query_cap };
+                    let hits: i32 = sp_spatial_hash_query((*w).broadphase, &((*ba).aabb), &qout);
+                    mut h: i32 = 0;
+                    while (h < hits) {
+                        let j: i32 = *(((((*w).query_buf) as i64) + ((h * 4) as i64)) as *i32);
+                        if (j > i) {
+                            let bb: *SpRigidBody2D = (((*w).bodies as i64) + ((j as i64) * bsz)) as *SpRigidBody2D;
+                            if ((*bb).used && (*bb).active && sp_phys_layers_can_collide(w, ba, bb)) {
+                                if (sp_aabb_intersects((*ba).aabb, (*bb).aabb)) {
+                                    mut pa = SpBodyShapePair { shape: &((*ba).shape), x: (*ba).x, y: (*ba).y, rot: (*ba).rotation };
+                                    mut pb = SpBodyShapePair { shape: &((*bb).shape), x: (*bb).x, y: (*bb).y, rot: (*bb).rotation };
+                                    mut man: SpContactManifold = sp_manifold_empty();
+                                    if (sp_collide_pairs(&pa, &pb, &man)) {
+                                        let is_trig: bool = (*ba).is_trigger || (*bb).is_trigger;
+                                        if (iter == 0) {
+                                            sp_phys_record_pair(w, ba, bb, is_trig);
+                                        }
+                                        if (!is_trig) {
+                                            sp_phys_resolve_contact_vel(ba, bb, &man);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        h = h + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            iter = iter + 1;
+        }
+
+        // 3. Integrate velocities -> positions
+        i = 0;
+        while (i < (*w).body_cap) {
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active && (*bp).kind != sp_rb_static()) {
+                (*bp).x = (*bp).x + (*bp).vel_x * dt;
+                (*bp).y = (*bp).y + (*bp).vel_y * dt;
+                if (!(*bp).fixed_rotation) {
+                    (*bp).rotation = (*bp).rotation + (*bp).angular_vel * dt;
+                }
+                sp_phys_body_sync_aabb(bp);
+            }
+            i = i + 1;
+        }
+
+        // 4. Position correction iterations
+        iter = 0;
+        while (iter < (*w).position_iters) {
+            i = 0;
+            while (i < (*w).body_cap) {
+                let ba: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+                if ((*ba).used && (*ba).active && !(*ba).is_trigger) {
+                    mut qout = SpHashQueryOut { ids: (*w).query_buf, max_out: (*w).query_cap };
+                    let hits: i32 = sp_spatial_hash_query((*w).broadphase, &((*ba).aabb), &qout);
+                    mut h: i32 = 0;
+                    while (h < hits) {
+                        let j: i32 = *(((((*w).query_buf) as i64) + ((h * 4) as i64)) as *i32);
+                        if (j > i) {
+                            let bb: *SpRigidBody2D = (((*w).bodies as i64) + ((j as i64) * bsz)) as *SpRigidBody2D;
+                            if ((*bb).used && (*bb).active && !(*bb).is_trigger && sp_phys_layers_can_collide(w, ba, bb)) {
+                                if (sp_aabb_intersects((*ba).aabb, (*bb).aabb)) {
+                                    mut pa = SpBodyShapePair { shape: &((*ba).shape), x: (*ba).x, y: (*ba).y, rot: (*ba).rotation };
+                                    mut pb = SpBodyShapePair { shape: &((*bb).shape), x: (*bb).x, y: (*bb).y, rot: (*bb).rotation };
+                                    mut man: SpContactManifold = sp_manifold_empty();
+                                    if (sp_collide_pairs(&pa, &pb, &man)) {
+                                        sp_phys_correct_position(ba, bb, &man);
+                                    }
+                                }
+                            }
+                        }
+                        h = h + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            iter = iter + 1;
+        }
+
+        // 5. Emit Enter/Stay/Exit events
+        sp_phys_emit_pair_events(w);
+    }
+}
+
+// Fixed-timestep accumulator driver
+fn sp_phys_world_step(w: *SpPhysicsWorld, frame_dt: f32): i32 {
+    unsafe {
+        if ((w as i64) == (0 as i64) || frame_dt <= (0.0 as f32)) { return 0; }
+        (*w).accumulator = (*w).accumulator + frame_dt;
+        mut steps: i32 = 0;
+        let fdt: f32 = (*w).fixed_dt;
+        while ((*w).accumulator >= fdt && steps < (*w).max_substeps) {
+            sp_phys_step_single(w, fdt);
+            (*w).accumulator = (*w).accumulator - fdt;
+            steps = steps + 1;
+        }
+        return steps;
+    }
+}
+

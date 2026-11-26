@@ -1,0 +1,303 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Texture & Software Sprite Blitter
+// Generic 32-bit RGBA pixel textures and alpha-aware blitting (game-agnostic).
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "canvas.sph";
+
+struct SpTexture {
+    id: i32,
+    width: i32,
+    height: i32,
+    pixels: *i32,
+}
+
+fn sp_texture_create(width: i32, height: i32): SpTexture {
+    let byte_count: i64 = (width as i64) * (height as i64) * (4 as i64);
+    let mem: *void = sph_alloc(byte_count);
+    unsafe {
+        let pix: *i32 = mem as *i32;
+        let tex = SpTexture {
+            id: 1,
+            width: width,
+            height: height,
+            pixels: pix,
+        };
+        sp_texture_clear(tex, 0);
+        return tex;
+    }
+}
+
+fn sp_texture_destroy(&tex: SpTexture): void {
+    unsafe {
+        if ((tex.pixels as i64) != (0 as i64)) {
+            sph_free(tex.pixels as *void);
+            tex.pixels = 0 as *i32;
+        }
+    }
+    tex.width = 0;
+    tex.height = 0;
+}
+
+fn sp_texture_clear(tex: SpTexture, color: i32): void {
+    let total: i32 = tex.width * tex.height;
+    let cvec = i32x4::splat(color);
+    mut i: i32 = 0;
+    unsafe {
+        while ((i + 4) <= total) {
+            let ptr: *i32 = ((tex.pixels as i64) + ((i * 4) as i64)) as *i32;
+            i32x4::store(ptr, cvec);
+            i = i + 4;
+        }
+        while (i < total) {
+            let ptr: *i32 = ((tex.pixels as i64) + ((i * 4) as i64)) as *i32;
+            *ptr = color;
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_texture_set_pixel(tex: SpTexture, x: i32, y: i32, color: i32): void {
+    if (x >= 0 && x < tex.width && y >= 0 && y < tex.height) {
+        unsafe {
+            let offset: i64 = ((y as i64) * (tex.width as i64)) + (x as i64);
+            let ptr: *i32 = ((tex.pixels as i64) + (offset * (4 as i64))) as *i32;
+            *ptr = color;
+        }
+    }
+}
+
+fn sp_texture_get_pixel(tex: SpTexture, x: i32, y: i32): i32 {
+    if (x >= 0 && x < tex.width && y >= 0 && y < tex.height) {
+        unsafe {
+            let offset: i64 = ((y as i64) * (tex.width as i64)) + (x as i64);
+            let ptr: *i32 = ((tex.pixels as i64) + (offset * (4 as i64))) as *i32;
+            return *ptr;
+        }
+    }
+    return 0;
+}
+
+fn sp_sprite_blit(ce: SpCanvas, tex: SpTexture,
+                  src_x: i32, src_y: i32, src_w: i32, src_h: i32,
+                  dst_x: i32, dst_y: i32, flip_x: bool): void {
+    if (!ce.is_valid) { return; }
+    mut sy: i32 = 0;
+    while (sy < src_h) {
+        let dy: i32 = dst_y + sy;
+        if (dy >= 0 && dy < ce.height) {
+            mut sx: i32 = 0;
+            while (sx < src_w) {
+                mut actual_sx: i32 = sx;
+                if (flip_x) {
+                    actual_sx = src_w - 1 - sx;
+                }
+                let dx: i32 = dst_x + sx;
+                if (dx >= 0 && dx < ce.width) {
+                    let pixel: i32 = sp_texture_get_pixel(tex, src_x + actual_sx, src_y + sy);
+                    let alpha: i32 = (pixel >> 24) & 255;
+                    if (alpha == 255) {
+                        sp_canvas_set_pixel(ce, dx, dy, pixel);
+                    } else if (alpha > 0) {
+                        sp_canvas_blend_pixel(ce, dx, dy, pixel);
+                    }
+                }
+                sx = sx + 1;
+            }
+        }
+        sy = sy + 1;
+    }
+}
+
+fn sp_sprite_blit_scaled(ce: SpCanvas, tex: SpTexture,
+                         src_x: i32, src_y: i32, src_w: i32, src_h: i32,
+                         dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, flip_x: bool): void {
+    if (!ce.is_valid || dst_w <= 0 || dst_h <= 0) {
+        return;
+    }
+    mut dy: i32 = 0;
+    while (dy < dst_h) {
+        let screen_y: i32 = dst_y + dy;
+        if (screen_y >= 0 && screen_y < ce.height) {
+            let sy: i32 = (dy * src_h) / dst_h;
+            mut dx: i32 = 0;
+            while (dx < dst_w) {
+                let screen_x: i32 = dst_x + dx;
+                if (screen_x >= 0 && screen_x < ce.width) {
+                    mut sx: i32 = (dx * src_w) / dst_w;
+                    if (flip_x) {
+                        sx = src_w - 1 - sx;
+                    }
+                    let pixel: i32 = sp_texture_get_pixel(tex, src_x + sx, src_y + sy);
+                    let alpha: i32 = (pixel >> 24) & 255;
+                    if (alpha == 255) {
+                        sp_canvas_set_pixel(ce, screen_x, screen_y, pixel);
+                    } else if (alpha > 0) {
+                        sp_canvas_blend_pixel(ce, screen_x, screen_y, pixel);
+                    }
+                }
+                dx = dx + 1;
+            }
+        }
+        dy = dy + 1;
+    }
+}
+
+fn sp_tex_modulate_argb(px: i32, tint: i32, opacity_255: i32): i32 {
+    let sa: i32 = (px >> 24) & 255;
+    if (sa <= 0 || opacity_255 <= 0) { return 0; }
+    let ta: i32 = (tint >> 24) & 255;
+    let tr: i32 = (tint >> 16) & 255;
+    let tg: i32 = (tint >> 8) & 255;
+    let tb: i32 = tint & 255;
+
+    let out_a: i32 = (((sa * ta) / 255) * opacity_255) / 255;
+    if (out_a <= 0) { return 0; }
+    let out_r: i32 = (((px >> 16) & 255) * tr) / 255;
+    let out_g: i32 = (((px >> 8) & 255) * tg) / 255;
+    let out_b: i32 = ((px & 255) * tb) / 255;
+    return (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+// Extended software sprite blit with tint, opacity, pivot, rotation, flip X/Y,
+// clip bounds, and blend_mode (0=alpha, 1=additive, 2=opaque).
+fn sp_sprite_blit_ex(ce: SpCanvas, tex: SpTexture,
+                     src_x: i32, src_y: i32, src_w: i32, src_h: i32,
+                     dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32,
+                     pivot_x: f32, pivot_y: f32, rot_rad: f32,
+                     tint: i32, opacity: f32,
+                     flip_x: bool, flip_y: bool, blend_mode: i32,
+                     clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32): void {
+    if (!ce.is_valid || dst_w <= (0.5 as f32) || dst_h <= (0.5 as f32) || src_w <= 0 || src_h <= 0) {
+        return;
+    }
+    let op_255: i32 = sp_clamp_i32((sp_clamp01(opacity) * (255.0 as f32)) as i32, 0, 255);
+    if (op_255 <= 0 && blend_mode != 2) { return; }
+
+    mut cmin_x: i32 = clip_x;
+    mut cmin_y: i32 = clip_y;
+    mut cmax_x: i32 = clip_x + clip_w;
+    mut cmax_y: i32 = clip_y + clip_h;
+    if (cmin_x < 0) { cmin_x = 0; }
+    if (cmin_y < 0) { cmin_y = 0; }
+    if (cmax_x > ce.width) { cmax_x = ce.width; }
+    if (cmax_y > ce.height) { cmax_y = ce.height; }
+    if (cmin_x >= cmax_x || cmin_y >= cmax_y) { return; }
+
+    let ox: f32 = dst_x - pivot_x * dst_w;
+    let oy: f32 = dst_y - pivot_y * dst_h;
+    let no_tint: bool = (tint == -1) && (op_255 == 255);
+
+    // Fast axis-aligned path
+    if (sp_abs_f32(rot_rad) < (0.0001 as f32)) {
+        mut x0: i32 = ox as i32;
+        mut y0: i32 = oy as i32;
+        mut x1: i32 = (ox + dst_w) as i32;
+        mut y1: i32 = (oy + dst_h) as i32;
+        let dw_i: i32 = x1 - x0;
+        let dh_i: i32 = y1 - y0;
+        if (dw_i <= 0 || dh_i <= 0) { return; }
+
+        mut sy_start: i32 = y0;
+        if (sy_start < cmin_y) { sy_start = cmin_y; }
+        mut sy_end: i32 = y1;
+        if (sy_end > cmax_y) { sy_end = cmax_y; }
+        mut sx_start: i32 = x0;
+        if (sx_start < cmin_x) { sx_start = cmin_x; }
+        mut sx_end: i32 = x1;
+        if (sx_end > cmax_x) { sx_end = cmax_x; }
+
+        mut py: i32 = sy_start;
+        while (py < sy_end) {
+            mut u_y: i32 = ((py - y0) * src_h) / dh_i;
+            if (flip_y) { u_y = src_h - 1 - u_y; }
+            mut px: i32 = sx_start;
+            while (px < sx_end) {
+                mut u_x: i32 = ((px - x0) * src_w) / dw_i;
+                if (flip_x) { u_x = src_w - 1 - u_x; }
+                let raw_px: i32 = sp_texture_get_pixel(tex, src_x + u_x, src_y + u_y);
+                mut col: i32 = raw_px;
+                if (!no_tint) { col = sp_tex_modulate_argb(raw_px, tint, op_255); }
+                if (blend_mode == 2) {
+                    sp_canvas_set_pixel(ce, px, py, col);
+                } else if (blend_mode == 1) {
+                    sp_canvas_add_pixel(ce, px, py, col);
+                } else {
+                    sp_canvas_blend_pixel(ce, px, py, col);
+                }
+                px = px + 1;
+            }
+            py = py + 1;
+        }
+        return;
+    }
+
+    // Rotated sprite inverse-affine scanline path around (dst_x, dst_y)
+    let c: f32 = sp_cos(rot_rad);
+    let s: f32 = sp_sin(rot_rad);
+    let lx0: f32 = -pivot_x * dst_w;
+    let ly0: f32 = -pivot_y * dst_h;
+    let lx1: f32 = lx0 + dst_w;
+    let ly1: f32 = ly0 + dst_h;
+
+    let x00: f32 = dst_x + lx0 * c - ly0 * s;
+    let y00: f32 = dst_y + lx0 * s + ly0 * c;
+    let x10: f32 = dst_x + lx1 * c - ly0 * s;
+    let y10: f32 = dst_y + lx1 * s + ly0 * c;
+    let x01: f32 = dst_x + lx0 * c - ly1 * s;
+    let y01: f32 = dst_y + lx0 * s + ly1 * c;
+    let x11: f32 = dst_x + lx1 * c - ly1 * s;
+    let y11: f32 = dst_y + lx1 * s + ly1 * c;
+
+    mut min_x: i32 = (sp_min_f32(sp_min_f32(x00, x10), sp_min_f32(x01, x11)) - (1.0 as f32)) as i32;
+    mut max_x: i32 = (sp_max_f32(sp_max_f32(x00, x10), sp_max_f32(x01, x11)) + (1.0 as f32)) as i32;
+    mut min_y: i32 = (sp_min_f32(sp_min_f32(y00, y10), sp_min_f32(y01, y11)) - (1.0 as f32)) as i32;
+    mut max_y: i32 = (sp_max_f32(sp_max_f32(y00, y10), sp_max_f32(y01, y11)) + (1.0 as f32)) as i32;
+
+    if (min_x < cmin_x) { min_x = cmin_x; }
+    if (min_y < cmin_y) { min_y = cmin_y; }
+    if (max_x > cmax_x) { max_x = cmax_x; }
+    if (max_y > cmax_y) { max_y = cmax_y; }
+
+    let inv_w: f32 = (src_w as f32) / dst_w;
+    let inv_h: f32 = (src_h as f32) / dst_h;
+    let off_px: f32 = pivot_x * dst_w;
+    let off_py: f32 = pivot_y * dst_h;
+
+    mut py: i32 = min_y;
+    while (py < max_y) {
+        let dy: f32 = ((py as f32) + (0.5 as f32)) - dst_y;
+        mut px: i32 = min_x;
+        while (px < max_x) {
+            let dx: f32 = ((px as f32) + (0.5 as f32)) - dst_x;
+            // Inverse rotate by -rot_rad
+            let lx: f32 = (dx * c + dy * s) + off_px;
+            let ly: f32 = (-dx * s + dy * c) + off_py;
+            if (lx >= (0.0 as f32) && lx < dst_w && ly >= (0.0 as f32) && ly < dst_h) {
+                mut u_x: i32 = (lx * inv_w) as i32;
+                mut u_y: i32 = (ly * inv_h) as i32;
+                if (u_x >= 0 && u_x < src_w && u_y >= 0 && u_y < src_h) {
+                    if (flip_x) { u_x = src_w - 1 - u_x; }
+                    if (flip_y) { u_y = src_h - 1 - u_y; }
+                    let raw_px: i32 = sp_texture_get_pixel(tex, src_x + u_x, src_y + u_y);
+                    mut col: i32 = raw_px;
+                    if (!no_tint) { col = sp_tex_modulate_argb(raw_px, tint, op_255); }
+                    if (blend_mode == 2) {
+                        sp_canvas_set_pixel(ce, px, py, col);
+                    } else if (blend_mode == 1) {
+                        sp_canvas_add_pixel(ce, px, py, col);
+                    } else {
+                        sp_canvas_blend_pixel(ce, px, py, col);
+                    }
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+

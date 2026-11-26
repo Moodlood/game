@@ -1,0 +1,56 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Error Types & Diagnostic Assertions
+// ============================================================================
+
+import "runtime_ffi.sph";
+
+fn sp_err_ok(): i32                { return 0; }
+fn sp_err_invalid_config(): i32    { return 1; }
+fn sp_err_invalid_argument(): i32  { return 2; }
+fn sp_err_not_found(): i32         { return 3; }
+fn sp_err_io_failed(): i32         { return 4; }
+fn sp_err_platform_failed(): i32   { return 5; }
+fn sp_err_render_failed(): i32     { return 6; }
+fn sp_err_audio_failed(): i32      { return 7; }
+fn sp_err_out_of_memory(): i32     { return 8; }
+fn sp_err_capacity_exceeded(): i32 { return 9; }
+fn sp_err_unsupported(): i32       { return 10; }
+fn sp_err_internal(): i32          { return 11; }
+
+struct SpError {
+    code: i32,
+    subsystem: string,
+    message: string,
+}
+
+fn sp_error_make(code: i32, subsystem: string, message: string): SpError {
+    return SpError {
+        code: code,
+        subsystem: subsystem,
+        message: message,
+    };
+}
+
+fn sp_error_code_name(code: i32): string {
+    if (code == sp_err_ok())                { return "OK"; }
+    if (code == sp_err_invalid_config())    { return "INVALID_CONFIG"; }
+    if (code == sp_err_invalid_argument())  { return "INVALID_ARGUMENT"; }
+    if (code == sp_err_not_found())         { return "NOT_FOUND"; }
+    if (code == sp_err_io_failed())         { return "IO_FAILED"; }
+    if (code == sp_err_platform_failed())   { return "PLATFORM_FAILED"; }
+    if (code == sp_err_render_failed())     { return "RENDER_FAILED"; }
+    if (code == sp_err_audio_failed())      { return "AUDIO_FAILED"; }
+    if (code == sp_err_out_of_memory())     { return "OUT_OF_MEMORY"; }
+    if (code == sp_err_capacity_exceeded()) { return "CAPACITY_EXCEEDED"; }
+    if (code == sp_err_unsupported())       { return "UNSUPPORTED"; }
+    return "INTERNAL";
+}
+
+fn sp_assert(cond: bool, subsystem: string, message: string): void {
+    if (!cond) {
+        println("[FATAL] [" + subsystem + "] Assertion failed: " + message);
+        sph_panic(message);
+    }
+}

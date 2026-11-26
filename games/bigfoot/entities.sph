@@ -1,0 +1,228 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Game-Specific Entity Archetypes & AI States
+// Separated from framework/ core during Phase One; migrates to Phase 2 ECS.
+// ============================================================================
+
+import "../../framework/physics/aabb.sph";
+import "../../framework/anim/sprite_anim.sph";
+import "animations.sph";
+
+fn bf_entity_none(): i32       { return 0; }
+fn bf_entity_player(): i32     { return 1; }
+fn bf_entity_enemy(): i32      { return 2; }
+fn bf_entity_coin(): i32       { return 3; }
+fn bf_entity_spring(): i32     { return 4; }
+fn bf_entity_goal(): i32       { return 5; }
+fn bf_entity_drone(): i32      { return 6; }
+fn bf_entity_turret(): i32     { return 7; }
+fn bf_entity_bullet(): i32     { return 8; }
+fn bf_entity_boss(): i32       { return 9; }
+fn bf_entity_platform(): i32   { return 10; }
+fn bf_entity_crumble(): i32    { return 11; }
+fn bf_entity_checkpoint(): i32 { return 12; }
+fn bf_entity_torch(): i32      { return 13; }
+
+fn bf_ai_patrol(): i32 { return 0; }
+fn bf_ai_alert(): i32  { return 1; }
+fn bf_ai_chase(): i32  { return 2; }
+fn bf_ai_jump(): i32   { return 3; }
+
+struct BfEntity {
+    id: i32,
+    active: bool,
+    entity_type: i32,
+
+    pos_x: f32,
+    pos_y: f32,
+    width: f32,
+    height: f32,
+
+    vel_x: f32,
+    vel_y: f32,
+    is_grounded: bool,
+    gravity_scale: f32,
+
+    col_offset_x: f32,
+    col_offset_y: f32,
+    col_width: f32,
+    col_height: f32,
+    is_trigger: bool,
+
+    health: i32,
+    max_health: i32,
+    coins: i32,
+    score: i32,
+    patrol_min: f32,
+    patrol_max: f32,
+    direction: f32,
+    coyote_timer: f32,
+    invincible_timer: f32,
+
+    ai_state: i32,
+    ai_timer: f32,
+    shoot_timer: f32,
+    squash_x: f32,
+    squash_y: f32,
+    start_x: f32,
+    start_y: f32,
+    phase: i32,
+    anim: SpAnimState,
+    guard_pad: i64,
+}
+
+fn bf_entity_create_empty(id: i32): BfEntity {
+    return BfEntity {
+        id: id, active: false, entity_type: bf_entity_none(),
+        pos_x: 0.0 as f32, pos_y: 0.0 as f32, width: 16.0 as f32, height: 16.0 as f32,
+        vel_x: 0.0 as f32, vel_y: 0.0 as f32, is_grounded: false, gravity_scale: 1.0 as f32,
+        col_offset_x: 0.0 as f32, col_offset_y: 0.0 as f32, col_width: 16.0 as f32, col_height: 16.0 as f32,
+        is_trigger: false,
+        health: 3, max_health: 3, coins: 0, score: 0,
+        patrol_min: 0.0 as f32, patrol_max: 0.0 as f32, direction: 1.0 as f32,
+        coyote_timer: 0.0 as f32, invincible_timer: 0.0 as f32,
+        ai_state: 0, ai_timer: 0.0 as f32, shoot_timer: 0.0 as f32,
+        squash_x: 1.0 as f32, squash_y: 1.0 as f32, start_x: 0.0 as f32, start_y: 0.0 as f32,
+        phase: 1,
+        anim: sp_anim_state_create(bf_clip_idle()),
+        guard_pad: 0 as i64,
+    };
+}
+
+fn bf_entity_create_player(id: i32, x: f32, y: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_player();
+    e.pos_x = x; e.pos_y = y;
+    e.width = 24.0 as f32; e.height = 32.0 as f32;
+    e.col_offset_x = 5.0 as f32; e.col_offset_y = 4.0 as f32;
+    e.col_width = 14.0 as f32; e.col_height = 28.0 as f32;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_enemy(id: i32, x: f32, y: f32, min_x: f32, max_x: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_enemy();
+    e.pos_x = x; e.pos_y = y;
+    e.vel_x = 40.0 as f32;
+    e.is_grounded = true;
+    e.col_offset_x = 2.0 as f32; e.col_offset_y = 4.0 as f32;
+    e.col_width = 12.0 as f32; e.col_height = 12.0 as f32;
+    e.anim = sp_anim_state_create(bf_clip_slime());
+    e.health = 1; e.max_health = 1; e.score = 100;
+    e.patrol_min = min_x; e.patrol_max = max_x;
+    e.ai_state = bf_ai_patrol();
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_drone(id: i32, x: f32, y: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_drone();
+    e.pos_x = x; e.pos_y = y;
+    e.gravity_scale = 0.0 as f32;
+    e.col_offset_x = 2.0 as f32; e.col_offset_y = 2.0 as f32;
+    e.col_width = 12.0 as f32; e.col_height = 12.0 as f32;
+    e.anim = sp_anim_state_create(bf_clip_drone());
+    e.health = 1; e.max_health = 1; e.score = 150;
+    e.ai_state = bf_ai_patrol();
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_turret(id: i32, x: f32, y: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_turret();
+    e.pos_x = x; e.pos_y = y;
+    e.is_grounded = true;
+    e.gravity_scale = 0.0 as f32;
+    e.col_offset_x = 1.0 as f32; e.col_offset_y = 1.0 as f32;
+    e.col_width = 14.0 as f32; e.col_height = 14.0 as f32;
+    e.anim = sp_anim_state_create(bf_clip_turret());
+    e.health = 2; e.max_health = 2; e.score = 200;
+    e.direction = -1.0 as f32;
+    e.shoot_timer = 1.5 as f32;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_bullet(id: i32, x: f32, y: f32, vx: f32, vy: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_bullet();
+    e.pos_x = x; e.pos_y = y;
+    e.width = 8.0 as f32; e.height = 8.0 as f32;
+    e.vel_x = vx; e.vel_y = vy;
+    e.gravity_scale = 0.0 as f32;
+    e.col_offset_x = 1.0 as f32; e.col_offset_y = 1.0 as f32;
+    e.col_width = 6.0 as f32; e.col_height = 6.0 as f32;
+    e.is_trigger = true;
+    e.health = 1; e.max_health = 1;
+    e.ai_timer = 4.0 as f32;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_boss(id: i32, x: f32, y: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_boss();
+    e.pos_x = x; e.pos_y = y;
+    e.width = 24.0 as f32; e.height = 32.0 as f32;
+    e.vel_x = 50.0 as f32;
+    e.is_grounded = true;
+    e.col_offset_x = 2.0 as f32; e.col_offset_y = 2.0 as f32;
+    e.col_width = 20.0 as f32; e.col_height = 30.0 as f32;
+    e.anim = sp_anim_state_create(bf_clip_boss());
+    e.health = 8; e.max_health = 8; e.score = 1000;
+    e.patrol_min = x - (120.0 as f32);
+    e.patrol_max = x + (120.0 as f32);
+    e.direction = -1.0 as f32;
+    e.ai_state = bf_ai_patrol();
+    e.shoot_timer = 2.0 as f32;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_platform(id: i32, x: f32, y: f32, min_x: f32, max_x: f32, speed: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_platform();
+    e.pos_x = x; e.pos_y = y;
+    e.width = 32.0 as f32; e.height = 12.0 as f32;
+    e.vel_x = speed;
+    e.gravity_scale = 0.0 as f32;
+    e.col_width = 32.0 as f32; e.col_height = 12.0 as f32;
+    e.anim = sp_anim_state_create(bf_clip_platform());
+    e.health = 1; e.max_health = 1;
+    e.patrol_min = min_x; e.patrol_max = max_x;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_create_checkpoint(id: i32, x: f32, y: f32): BfEntity {
+    mut e: BfEntity = bf_entity_create_empty(id);
+    e.active = true;
+    e.entity_type = bf_entity_checkpoint();
+    e.pos_x = x; e.pos_y = y;
+    e.width = 16.0 as f32; e.height = 24.0 as f32;
+    e.is_grounded = true;
+    e.gravity_scale = 0.0 as f32;
+    e.col_offset_x = 2.0 as f32; e.col_offset_y = 2.0 as f32;
+    e.col_width = 12.0 as f32; e.col_height = 22.0 as f32;
+    e.is_trigger = true;
+    e.anim = sp_anim_state_create(bf_clip_checkpoint());
+    e.health = 1; e.max_health = 1; e.score = 50;
+    e.start_x = x; e.start_y = y;
+    return e;
+}
+
+fn bf_entity_get_collider_aabb(e: BfEntity): SpAABB {
+    return sp_aabb_create(e.pos_x + e.col_offset_x, e.pos_y + e.col_offset_y, e.col_width, e.col_height);
+}
+

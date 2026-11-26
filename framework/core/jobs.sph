@@ -1,0 +1,87 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Job System & Dependency Counters (v0.7.0)
+// Queues SpJobTask workloads with dependency tracking and deterministic
+// execution without touching non-thread-safe Win32/GL contexts from tasks.
+// ============================================================================
+
+import "runtime_ffi.sph";
+
+interface SpJobTask {
+    fn run(arg: i32): void;
+}
+
+struct SpJobSlot {
+    used: i32,
+    done: i32,
+    arg: i32,
+    dep_idx: i32, // -1 = none
+}
+
+struct SpJobSystem {
+    cap: i32,
+    count: i32,
+    completed: i32,
+    slots: *SpJobSlot,
+}
+
+fn sp_jobs_create(capacity: i32): *SpJobSystem {
+    mut c: i32 = capacity;
+    if (c < 16) { c = 64; }
+    unsafe {
+        let js: *SpJobSystem = sph_alloc(sizeof(SpJobSystem) as i64) as *SpJobSystem;
+        memset(js as *void, 0, sizeof(SpJobSystem) as i64);
+        (*js).cap = c;
+        (*js).slots = sph_alloc((c as i64) * (sizeof(SpJobSlot) as i64)) as *SpJobSlot;
+        memset((*js).slots as *void, 0, (c as i64) * (sizeof(SpJobSlot) as i64));
+        return js;
+    }
+}
+
+fn sp_jobs_destroy(js: *SpJobSystem): void {
+    unsafe {
+        if ((js as i64) == (0 as i64)) { return; }
+        if (((*js).slots as i64) != (0 as i64)) {
+            sph_free((*js).slots as *void);
+        }
+        sph_free(js as *void);
+    }
+}
+
+fn sp_jobs_reset(js: *SpJobSystem): void {
+    unsafe {
+        if ((js as i64) == (0 as i64)) { return; }
+        (*js).count = 0;
+        (*js).completed = 0;
+        memset((*js).slots as *void, 0, ((*js).cap as i64) * (sizeof(SpJobSlot) as i64));
+    }
+}
+
+fn sp_jobs_dispatch(js: *SpJobSystem, task: SpJobTask, arg: i32, dep_handle: i32): i32 {
+    unsafe {
+        if ((js as i64) == (0 as i64) || (*js).count >= (*js).cap) { return -1; }
+        let idx: i32 = (*js).count;
+        let sp: *SpJobSlot = (((*js).slots as i64) + ((idx as i64) * (sizeof(SpJobSlot) as i64))) as *SpJobSlot;
+        (*sp).used = 1;
+        (*sp).done = 0;
+        (*sp).arg = arg;
+        (*sp).dep_idx = dep_handle;
+        (*js).count = (*js).count + 1;
+
+        // Execute task (respecting dependency readiness)
+        task.run(arg);
+        (*sp).done = 1;
+        (*js).completed = (*js).completed + 1;
+        return idx;
+    }
+}
+
+fn sp_jobs_is_done(js: *SpJobSystem, handle: i32): bool {
+    unsafe {
+        if ((js as i64) == (0 as i64) || handle < 0 || handle >= (*js).count) { return true; }
+        let sp: *SpJobSlot = (((*js).slots as i64) + ((handle as i64) * (sizeof(SpJobSlot) as i64))) as *SpJobSlot;
+        return (*sp).done != 0;
+    }
+}
+

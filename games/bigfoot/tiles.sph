@@ -1,0 +1,46 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Tile Semantics & Game-Specific Color Palette
+// ============================================================================
+
+import "../../framework/math/color.sph";
+
+fn bf_tile_is_solid(tile_id: i32): bool {
+    return (tile_id == 1 || tile_id == 2 || tile_id == 3);
+}
+
+fn bf_tile_is_hazard(tile_id: i32): bool {
+    return (tile_id == 5);
+}
+
+fn bf_tile_is_coin(tile_id: i32): bool {
+    return (tile_id == 4);
+}
+
+fn bf_tile_is_spring(tile_id: i32): bool {
+    return (tile_id == 6);
+}
+
+fn bf_tile_is_goal(tile_id: i32): bool {
+    return (tile_id == 7);
+}
+
+fn bf_tile_is_crumble(tile_id: i32): bool {
+    return (tile_id == 8);
+}
+
+fn bf_tile_is_checkpoint(tile_id: i32): bool {
+    return (tile_id == 9);
+}
+
+// Bigfoot Platformer Palette
+fn bf_col_sky_blue(): i32     { return sp_color_to_u32(sp_color_rgb(120, 180, 245)); }
+fn bf_col_grass_green(): i32  { return sp_color_to_u32(sp_color_rgb(85, 180, 60)); }
+fn bf_col_dirt_brown(): i32   { return sp_color_to_u32(sp_color_rgb(140, 85, 45)); }
+fn bf_col_stone_gray(): i32   { return sp_color_to_u32(sp_color_rgb(120, 125, 135)); }
+fn bf_col_coin_gold(): i32    { return sp_color_to_u32(sp_color_rgb(255, 215, 0)); }
+fn bf_col_spike_silver(): i32 { return sp_color_to_u32(sp_color_rgb(200, 205, 215)); }
+fn bf_col_spring_pink(): i32  { return sp_color_to_u32(sp_color_rgb(255, 105, 180)); }
+fn bf_col_lava_red(): i32     { return sp_color_to_u32(sp_color_rgb(240, 70, 30)); }
+

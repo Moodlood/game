@@ -1,0 +1,435 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Levels 1..3, Boss Arena, Procedural Levels & Disk I/O
+// Migrated cleanly onto framework SpTileGrid with zero-leak title formatting.
+// ============================================================================
+
+import "../../framework/core/fmt.sph";
+import "../../framework/world/tile_grid.sph";
+
+fn bf_level_cols(): i32 { return 40; }
+fn bf_level_rows(): i32 { return 30; }
+
+struct BfLevelInfo {
+    literal_title: string,
+    has_literal: bool,
+    level_num: i32,
+    prefix: string,
+    suffix: string,
+    seed_num: i32,
+    is_boss: bool,
+    biome: i32,
+    has_lighting: bool,
+    bgm_track: i32,
+}
+
+fn bf_format_level_title(&buf: SpFmtBuf, info: BfLevelInfo): void {
+    sp_fmt_reset(buf);
+    if (info.has_literal) {
+        sp_fmt_append_str(buf, info.literal_title);
+        return;
+    }
+    sp_fmt_append_str(buf, "LVL ");
+    sp_fmt_append_i32(buf, info.level_num);
+    sp_fmt_append_str(buf, ": ");
+    sp_fmt_append_str(buf, info.prefix);
+    sp_fmt_append_str(buf, " ");
+    sp_fmt_append_str(buf, info.suffix);
+    if (info.is_boss) {
+        sp_fmt_append_str(buf, " [BOSS ARENA]");
+    } else {
+        sp_fmt_append_str(buf, " [SEED #");
+        sp_fmt_append_i32(buf, info.seed_num);
+        sp_fmt_append_str(buf, "]");
+    }
+}
+
+fn bf_pcg_prefix(seed: i32): string {
+    let p_idx: i32 = seed % 10;
+    if (p_idx == 1) { return "SHADOW"; }
+    if (p_idx == 2) { return "CRYSTAL"; }
+    if (p_idx == 3) { return "OBSIDIAN"; }
+    if (p_idx == 4) { return "SUNKEN"; }
+    if (p_idx == 5) { return "CELESTIAL"; }
+    if (p_idx == 6) { return "FORBIDDEN"; }
+    if (p_idx == 7) { return "THUNDER"; }
+    if (p_idx == 8) { return "NEON"; }
+    if (p_idx == 9) { return "ANCIENT"; }
+    return "EMERALD";
+}
+
+fn bf_pcg_suffix(seed: i32): string {
+    let s_idx: i32 = (seed / 10) % 10;
+    if (s_idx == 1) { return "CHASM"; }
+    if (s_idx == 2) { return "SPIRE"; }
+    if (s_idx == 3) { return "CITADEL"; }
+    if (s_idx == 4) { return "DEPTHS"; }
+    if (s_idx == 5) { return "RUINS"; }
+    if (s_idx == 6) { return "SANCTUARY"; }
+    if (s_idx == 7) { return "PEAKS"; }
+    if (s_idx == 8) { return "LABYRINTH"; }
+    if (s_idx == 9) { return "VAULT"; }
+    return "VALLEY";
+}
+
+// ----------------------------------------------------------------------------
+// Hand-Crafted Level 1: "Greenfield Meadows"
+// ----------------------------------------------------------------------------
+fn bf_build_level_1(map: SpTileGrid): void {
+    sp_tile_grid_clear(map, 0);
+
+    mut c: i32 = 0;
+    while (c < 40) {
+        sp_tile_grid_set(map, c, 27, 1);
+        sp_tile_grid_set(map, c, 28, 2);
+        sp_tile_grid_set(map, c, 29, 2);
+        c = c + 1;
+    }
+
+    mut p: i32 = 6;
+    while (p <= 11) { sp_tile_grid_set(map, p, 23, 1); p = p + 1; }
+    p = 15;
+    while (p <= 20) { sp_tile_grid_set(map, p, 19, 1); p = p + 1; }
+    p = 24;
+    while (p <= 29) { sp_tile_grid_set(map, p, 15, 1); p = p + 1; }
+
+    sp_tile_grid_set(map, 7, 21, 4);
+    sp_tile_grid_set(map, 9, 21, 4);
+    sp_tile_grid_set(map, 16, 17, 4);
+    sp_tile_grid_set(map, 18, 17, 4);
+    sp_tile_grid_set(map, 25, 13, 4);
+    sp_tile_grid_set(map, 27, 13, 4);
+
+    sp_tile_grid_set(map, 13, 25, 4);
+    sp_tile_grid_set(map, 22, 25, 4);
+
+    p = 33;
+    while (p <= 37) { sp_tile_grid_set(map, p, 21, 3); p = p + 1; }
+    sp_tile_grid_set(map, 35, 20, 7);
+    sp_tile_grid_set(map, 13, 26, 6);
+}
+
+// ----------------------------------------------------------------------------
+// Hand-Crafted Level 2: "Spikefall Cavern"
+// ----------------------------------------------------------------------------
+fn bf_build_level_2(map: SpTileGrid): void {
+    sp_tile_grid_clear(map, 0);
+
+    mut c: i32 = 0;
+    while (c < 40) {
+        if ((c >= 10 && c <= 14) || (c >= 22 && c <= 26)) {
+            sp_tile_grid_set(map, c, 28, 5);
+            sp_tile_grid_set(map, c, 29, 2);
+        } else {
+            sp_tile_grid_set(map, c, 27, 3);
+            sp_tile_grid_set(map, c, 28, 3);
+            sp_tile_grid_set(map, c, 29, 3);
+        }
+        c = c + 1;
+    }
+
+    sp_tile_grid_set(map, 11, 23, 3);
+    sp_tile_grid_set(map, 12, 23, 8);
+    sp_tile_grid_set(map, 13, 23, 3);
+
+    sp_tile_grid_set(map, 11, 21, 4);
+    sp_tile_grid_set(map, 13, 21, 4);
+
+    mut p: i32 = 18;
+    while (p <= 30) {
+        if (p == 24 || p == 25) {
+            sp_tile_grid_set(map, p, 18, 8);
+        } else {
+            sp_tile_grid_set(map, p, 18, 3);
+        }
+        p = p + 1;
+    }
+
+    sp_tile_grid_set(map, 19, 17, 9);
+    sp_tile_grid_set(map, 16, 26, 6);
+
+    sp_tile_grid_set(map, 20, 16, 4);
+    sp_tile_grid_set(map, 24, 16, 4);
+    sp_tile_grid_set(map, 28, 16, 4);
+
+    p = 34;
+    while (p <= 39) { sp_tile_grid_set(map, p, 24, 3); p = p + 1; }
+    sp_tile_grid_set(map, 37, 23, 7);
+}
+
+// ----------------------------------------------------------------------------
+// Hand-Crafted Level 3: "Castle of the Sky"
+// ----------------------------------------------------------------------------
+fn bf_build_level_3(map: SpTileGrid): void {
+    sp_tile_grid_clear(map, 0);
+
+    mut c: i32 = 0;
+    while (c <= 8) {
+        sp_tile_grid_set(map, c, 27, 3);
+        sp_tile_grid_set(map, c, 28, 3);
+        sp_tile_grid_set(map, c, 29, 3);
+        c = c + 1;
+    }
+
+    sp_tile_grid_set(map, 6, 26, 6);
+
+    mut p: i32 = 10;
+    while (p <= 14) { sp_tile_grid_set(map, p, 22, 3); p = p + 1; }
+    p = 15;
+    while (p <= 19) { sp_tile_grid_set(map, p, 17, 3); p = p + 1; }
+    p = 20;
+    while (p <= 24) { sp_tile_grid_set(map, p, 12, 3); p = p + 1; }
+
+    sp_tile_grid_set(map, 12, 20, 4);
+    sp_tile_grid_set(map, 17, 15, 4);
+    sp_tile_grid_set(map, 22, 10, 4);
+    sp_tile_grid_set(map, 23, 11, 6);
+
+    p = 28;
+    while (p <= 38) { sp_tile_grid_set(map, p, 8, 3); p = p + 1; }
+
+    sp_tile_grid_set(map, 30, 6, 4);
+    sp_tile_grid_set(map, 32, 6, 4);
+    sp_tile_grid_set(map, 34, 6, 4);
+    sp_tile_grid_set(map, 36, 7, 7);
+
+    c = 9;
+    while (c < 40) { sp_tile_grid_set(map, c, 29, 5); c = c + 1; }
+}
+
+// ----------------------------------------------------------------------------
+// Procedural Boss Arena & Level Architect (PCG)
+// ----------------------------------------------------------------------------
+fn bf_build_boss_arena(map: SpTileGrid, level_idx: i32, seed: i32): BfLevelInfo {
+    sp_tile_grid_clear(map, 0);
+
+    mut c: i32 = 0;
+    while (c < 40) {
+        sp_tile_grid_set(map, c, 27, 3);
+        sp_tile_grid_set(map, c, 28, 3);
+        sp_tile_grid_set(map, c, 29, 3);
+        c = c + 1;
+    }
+
+    mut p: i32 = 8;
+    while (p <= 14) { sp_tile_grid_set(map, p, 22, 3); p = p + 1; }
+    p = 17;
+    while (p <= 23) { sp_tile_grid_set(map, p, 16, 3); p = p + 1; }
+    p = 27;
+    while (p <= 36) { sp_tile_grid_set(map, p, 11, 3); p = p + 1; }
+
+    sp_tile_grid_set(map, 10, 20, 4);
+    sp_tile_grid_set(map, 20, 14, 4);
+    sp_tile_grid_set(map, 30, 9, 4);
+    sp_tile_grid_set(map, 32, 9, 4);
+
+    sp_tile_grid_set(map, 6, 26, 6);
+    sp_tile_grid_set(map, 15, 26, 6);
+    sp_tile_grid_set(map, 24, 26, 6);
+
+    sp_tile_grid_set(map, 35, 10, 7);
+    sp_tile_grid_set(map, 3, 26, 9);
+
+    sp_tile_grid_set(map, 11, 26, 10);
+    sp_tile_grid_set(map, 20, 26, 11);
+    sp_tile_grid_set(map, 15, 8, 12);
+    sp_tile_grid_set(map, 28, 10, 13);
+    sp_tile_grid_set(map, 31, 7, 14);
+
+    return BfLevelInfo {
+        literal_title: "",
+        has_literal: false,
+        level_num: level_idx + 1,
+        prefix: bf_pcg_prefix(seed),
+        suffix: bf_pcg_suffix(seed),
+        seed_num: seed % 10000,
+        is_boss: true,
+        biome: 3,
+        has_lighting: true,
+        bgm_track: 4,
+    };
+}
+
+fn bf_build_procedural_level(map: SpTileGrid, level_idx: i32): BfLevelInfo {
+    let seed_start: i32 = (1337 + level_idx * 7919) & 2147483647;
+    if ((level_idx % 5) == 4) {
+        return bf_build_boss_arena(map, level_idx, seed_start);
+    }
+
+    mut seed: i32 = seed_start;
+    let biome: i32 = level_idx % 4;
+    mut main_tile: i32 = 1;
+    mut sub_tile: i32 = 2;
+    mut bgm_track: i32 = 1;
+    mut has_lighting: bool = false;
+
+    if (biome == 1) {
+        main_tile = 3; sub_tile = 3; bgm_track = 2; has_lighting = true;
+    } else if (biome == 2) {
+        main_tile = 3; sub_tile = 3; bgm_track = 3; has_lighting = false;
+    } else if (biome == 3) {
+        main_tile = 3; sub_tile = 3; bgm_track = 2; has_lighting = true;
+    }
+
+    sp_tile_grid_clear(map, 0);
+
+    mut c: i32 = 0;
+    while (c <= 5) {
+        sp_tile_grid_set(map, c, 27, main_tile);
+        sp_tile_grid_set(map, c, 28, sub_tile);
+        sp_tile_grid_set(map, c, 29, sub_tile);
+        c = c + 1;
+    }
+
+    let goal_row: i32 = 17 + (seed % 7);
+    c = 34;
+    while (c < 40) {
+        sp_tile_grid_set(map, c, goal_row, main_tile);
+        if (goal_row < 27) {
+            sp_tile_grid_set(map, c, goal_row + 1, sub_tile);
+        }
+        c = c + 1;
+    }
+    sp_tile_grid_set(map, 37, goal_row - 1, 7);
+
+    mut cur_c: i32 = 5;
+    mut cur_r: i32 = 26;
+    mut plat_idx: i32 = 0;
+    mut chk_placed: bool = false;
+    mut e1_placed: bool = false;
+    mut e2_placed: bool = false;
+    mut plt_placed: bool = false;
+
+    while (cur_c < 33) {
+        seed = ((seed * 1664525) + 1013904223) & 2147483647;
+        let gap: i32 = 2 + (seed % 4);
+        let pw_raw: i32 = 3 + ((seed / 8) % 4);
+        let delta_r: i32 = ((seed / 64) % 7) - 3;
+        mut next_r: i32 = cur_r + delta_r;
+        if (next_r < 11) { next_r = 11; }
+        if (next_r > 26) { next_r = 26; }
+
+        let p_start: i32 = cur_c + gap;
+        mut p_end: i32 = p_start + pw_raw - 1;
+        if (p_end > 33) { p_end = 33; }
+        let pw: i32 = p_end - p_start + 1;
+
+        if (pw >= 2) {
+            mut pc: i32 = p_start;
+            while (pc <= p_end) {
+                mut t: i32 = main_tile;
+                if (biome == 1 && pc == (p_start + 1) && pw >= 4 && ((seed % 3) == 0)) {
+                    t = 8;
+                }
+                sp_tile_grid_set(map, pc, next_r, t);
+                if (biome == 0 && next_r < 27) {
+                    sp_tile_grid_set(map, pc, next_r + 1, sub_tile);
+                }
+                pc = pc + 1;
+            }
+
+            if ((cur_r - next_r) >= 3) {
+                sp_tile_grid_set(map, p_start, next_r, 6);
+            }
+
+            if (p_start + 1 < p_end) {
+                sp_tile_grid_set(map, p_start + 1, next_r - 1, 4);
+                if (pw >= 4) {
+                    sp_tile_grid_set(map, p_start + 2, next_r - 1, 4);
+                }
+            }
+
+            if (!chk_placed && p_start <= 22 && p_end >= 18) {
+                sp_tile_grid_set(map, p_start, next_r - 1, 9);
+                chk_placed = true;
+            }
+
+            if (!e1_placed && plat_idx == 0 && pw >= 4) {
+                sp_tile_grid_set(map, p_start + 1, next_r - 1, 10);
+                e1_placed = true;
+            } else if (!e2_placed && plat_idx >= 1 && pw >= 4) {
+                sp_tile_grid_set(map, p_start + 1, next_r - 1, 11);
+                e2_placed = true;
+            }
+
+            if (!plt_placed && gap >= 4 && (biome == 1 || biome == 2)) {
+                sp_tile_grid_set(map, cur_c + 1, next_r, 15);
+                plt_placed = true;
+            }
+
+            mut hc: i32 = cur_c;
+            while (hc < p_start) {
+                sp_tile_grid_set(map, hc, 29, 5);
+                hc = hc + 1;
+            }
+
+            cur_c = p_end + 1;
+            cur_r = next_r;
+            plat_idx = plat_idx + 1;
+        } else {
+            cur_c = 34;
+        }
+    }
+
+    if (biome == 1 || biome == 2) {
+        sp_tile_grid_set(map, 18, 8, 12);
+    }
+    if (biome == 2 || biome == 3) {
+        sp_tile_grid_set(map, 23, 10, 13);
+    }
+
+    return BfLevelInfo {
+        literal_title: "",
+        has_literal: false,
+        level_num: level_idx + 1,
+        prefix: bf_pcg_prefix(seed_start),
+        suffix: bf_pcg_suffix(seed_start),
+        seed_num: seed_start % 10000,
+        is_boss: false,
+        biome: biome,
+        has_lighting: has_lighting,
+        bgm_track: bgm_track,
+    };
+}
+
+fn bf_build_level(map: SpTileGrid, level_idx: i32): BfLevelInfo {
+    if (level_idx == 0) {
+        bf_build_level_1(map);
+        sp_tile_grid_set(map, 9, 26, 10);
+        sp_tile_grid_set(map, 16, 26, 11);
+        sp_tile_grid_set(map, 11, 20, 15);
+        return BfLevelInfo {
+            literal_title: "LVL 1: GREENFIELD MEADOWS",
+            has_literal: true,
+            level_num: 1, prefix: "", suffix: "", seed_num: 0, is_boss: false,
+            biome: 0, has_lighting: false, bgm_track: 1,
+        };
+    } else if (level_idx == 1) {
+        bf_build_level_2(map);
+        sp_tile_grid_set(map, 14, 17, 10);
+        sp_tile_grid_set(map, 20, 17, 11);
+        sp_tile_grid_set(map, 17, 9, 12);
+        return BfLevelInfo {
+            literal_title: "LVL 2: SPIKEFALL CAVERN",
+            has_literal: true,
+            level_num: 2, prefix: "", suffix: "", seed_num: 0, is_boss: false,
+            biome: 1, has_lighting: true, bgm_track: 2,
+        };
+    } else if (level_idx == 2) {
+        bf_build_level_3(map);
+        sp_tile_grid_set(map, 11, 10, 12);
+        sp_tile_grid_set(map, 22, 11, 13);
+        sp_tile_grid_set(map, 16, 10, 15);
+        sp_tile_grid_set(map, 31, 6, 14);
+        return BfLevelInfo {
+            literal_title: "LVL 3: CASTLE OF THE SKY",
+            has_literal: true,
+            level_num: 3, prefix: "", suffix: "", seed_num: 0, is_boss: false,
+            biome: 2, has_lighting: false, bgm_track: 3,
+        };
+    }
+
+    return bf_build_procedural_level(map, level_idx);
+}
+

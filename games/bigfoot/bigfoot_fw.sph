@@ -1,0 +1,156 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Pure Framework Subsystem Driver (v0.8.0)
+// Exercises SpEcsWorld, SpPhysicsWorld, SpTilemap, SpParticlePool,
+// SpCamera2D, SpInputSystem, and SpAnimController strictly via framework/.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+struct SpBigfootFwScene {
+    ecs: *SpEcsWorld,
+    pw: *SpPhysicsWorld,
+    player_ent_idx: i32,
+    player_ent_gen: i32,
+    player_body_idx: i32,
+    player_body_gen: i32,
+    tilemap: *SpTilemap,
+    particles: *SpParticlePool,
+    emitter: *SpParticleEmitter,
+    cam: *SpCamera2D,
+    input: *SpInputSystem,
+    anim: *SpAnimController,
+}
+
+fn sp_bf_fw_create(): *SpBigfootFwScene {
+    unsafe {
+        let s: *SpBigfootFwScene = sph_alloc(sizeof(SpBigfootFwScene) as i64) as *SpBigfootFwScene;
+        memset(s as *void, 0, sizeof(SpBigfootFwScene) as i64);
+
+        let ecs_p: *SpEcsWorld = sph_alloc(sizeof(SpEcsWorld) as i64) as *SpEcsWorld;
+        mut ecs_v: SpEcsWorld = sp_ecs_create(32);
+        let pe: SpEntityId = sp_ecs_create_entity(ecs_v, "Bigfoot");
+        sp_ecs_add_transform(ecs_v, pe, sp_transform_comp_default());
+        memcpy(ecs_p as *void, (&ecs_v) as *void, sizeof(SpEcsWorld) as i64);
+        (*s).ecs = ecs_p;
+        (*s).player_ent_idx = pe.index;
+        (*s).player_ent_gen = pe.generation;
+
+        let pw_p: *SpPhysicsWorld = sph_alloc(sizeof(SpPhysicsWorld) as i64) as *SpPhysicsWorld;
+        mut pw_v: SpPhysicsWorld = sp_phys_world_create(0.0 as f32, 900.0 as f32, 64);
+        memcpy(pw_p as *void, (&pw_v) as *void, sizeof(SpPhysicsWorld) as i64);
+        (*s).pw = pw_p;
+
+        mut pdesc: SpRigidBodyDesc = sp_rb_desc_default(sp_rb_dynamic(), 64.0 as f32, 120.0 as f32);
+        mut pshp: SpShape2D = sp_shape_make_aabb(10.0 as f32, 14.0 as f32);
+        let pb: SpBodyId = sp_phys_create_body((*s).pw, &pdesc, &pshp);
+        (*s).player_body_idx = pb.index;
+        (*s).player_body_gen = pb.generation;
+
+        mut gdesc: SpRigidBodyDesc = sp_rb_desc_default(sp_rb_static(), 160.0 as f32, 200.0 as f32);
+        mut gshp: SpShape2D = sp_shape_make_aabb(160.0 as f32, 16.0 as f32);
+        sp_phys_create_body((*s).pw, &gdesc, &gshp);
+
+        let tm_p: *SpTilemap = sph_alloc(sizeof(SpTilemap) as i64) as *SpTilemap;
+        mut tm_v: SpTilemap = sp_tilemap_create(20, 15, 16, 16, 0, 4);
+        memcpy(tm_p as *void, (&tm_v) as *void, sizeof(SpTilemap) as i64);
+        (*s).tilemap = tm_p;
+        sp_tilemap_set((*s).tilemap, sp_tmap_layer_collision(), 4, 12, 1);
+
+        let pp_p: *SpParticlePool = sph_alloc(sizeof(SpParticlePool) as i64) as *SpParticlePool;
+        mut pp_v: SpParticlePool = sp_particle_pool_create(64);
+        memcpy(pp_p as *void, (&pp_v) as *void, sizeof(SpParticlePool) as i64);
+        (*s).particles = pp_p;
+
+        let em_p: *SpParticleEmitter = sph_alloc(sizeof(SpParticleEmitter) as i64) as *SpParticleEmitter;
+        mut em_v: SpParticleEmitter = sp_emitter_default(64.0 as f32, 120.0 as f32);
+        memcpy(em_p as *void, (&em_v) as *void, sizeof(SpParticleEmitter) as i64);
+        (*s).emitter = em_p;
+
+        let cam_p: *SpCamera2D = sph_alloc(sizeof(SpCamera2D) as i64) as *SpCamera2D;
+        mut cam_v: SpCamera2D = sp_camera_create(0, 0, 640, 480);
+        memcpy(cam_p as *void, (&cam_v) as *void, sizeof(SpCamera2D) as i64);
+        (*s).cam = cam_p;
+
+        let inp_p: *SpInputSystem = sph_alloc(sizeof(SpInputSystem) as i64) as *SpInputSystem;
+        mut inp_v: SpInputSystem = sp_input_sys_create(4, 8);
+        memcpy(inp_p as *void, (&inp_v) as *void, sizeof(SpInputSystem) as i64);
+        (*s).input = inp_p;
+        sp_input_register_action((*s).input, 0);
+        sp_input_bind_key((*s).input, 0, sp_key_space(), 1.0 as f32);
+
+        let an_p: *SpAnimController = sph_alloc(sizeof(SpAnimController) as i64) as *SpAnimController;
+        mut an_v: SpAnimController = sp_anim_ctrl_create(4, 4, 4);
+        memcpy(an_p as *void, (&an_v) as *void, sizeof(SpAnimController) as i64);
+        (*s).anim = an_p;
+        sp_anim_ctrl_add_clip((*s).anim, 0, sp_anim_loop_repeat(), 0);
+        sp_anim_ctrl_add_frame((*s).anim, 0, SpRecti { x: 0, y: 0, w: 16, h: 16 }, 0.1 as f32);
+        sp_anim_ctrl_add_state((*s).anim, 0, 0, 1.0 as f32);
+        sp_anim_ctrl_enter_state((*s).anim, 0, 0.0 as f32);
+        return s;
+    }
+}
+
+fn sp_bf_fw_step(s: *SpBigfootFwScene, dt: f32): void {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return; }
+        sp_phys_world_step((*s).pw, dt);
+        sp_anim_ctrl_update((*s).anim, dt);
+        sp_particle_pool_update_simd((*s).particles, (*s).emitter, dt);
+        let pbid = SpBodyId { index: (*s).player_body_idx, generation: (*s).player_body_gen };
+        let rb: *SpRigidBody2D = sp_phys_get_body((*s).pw, pbid);
+        if ((rb as i64) != (0 as i64)) {
+            let peid = SpEntityId { index: (*s).player_ent_idx, generation: (*s).player_ent_gen };
+            let tp: *SpTransformComp = sp_ecs_get_transform(*((*s).ecs), peid);
+            if ((tp as i64) != (0 as i64)) {
+                (*tp).local_x = (*rb).x;
+                (*tp).local_y = (*rb).y;
+            }
+        }
+    }
+}
+
+fn sp_bf_fw_player_y(s: *SpBigfootFwScene): f32 {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return 0.0 as f32; }
+        let peid = SpEntityId { index: (*s).player_ent_idx, generation: (*s).player_ent_gen };
+        let tp: *SpTransformComp = sp_ecs_get_transform(*((*s).ecs), peid);
+        if ((tp as i64) == (0 as i64)) { return 0.0 as f32; }
+        return (*tp).local_y;
+    }
+}
+
+fn sp_bf_fw_destroy(s: *SpBigfootFwScene): void {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return; }
+        mut an_v: SpAnimController = *((*s).anim);
+        sp_anim_ctrl_destroy(an_v);
+        sph_free((*s).anim as *void);
+
+        mut inp_v: SpInputSystem = *((*s).input);
+        sp_input_sys_destroy(inp_v);
+        sph_free((*s).input as *void);
+
+        sph_free((*s).cam as *void);
+        sph_free((*s).emitter as *void);
+
+        mut pp_v: SpParticlePool = *((*s).particles);
+        sp_particle_pool_destroy(pp_v);
+        sph_free((*s).particles as *void);
+
+        mut tm_v: SpTilemap = *((*s).tilemap);
+        sp_tilemap_destroy(tm_v);
+        sph_free((*s).tilemap as *void);
+
+        mut pw_v: SpPhysicsWorld = *((*s).pw);
+        sp_phys_world_destroy(pw_v);
+        sph_free((*s).pw as *void);
+
+        mut ecs_v: SpEcsWorld = *((*s).ecs);
+        sp_ecs_destroy(ecs_v);
+        sph_free((*s).ecs as *void);
+
+        sph_free(s as *void);
+    }
+}

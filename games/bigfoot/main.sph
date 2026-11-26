@@ -1,0 +1,208 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Game Application Entry Point
+// Implements framework SpGameApp interface via centralized SpEngineContext.
+// ============================================================================
+
+import "../../framework/framework.sph";
+import "assets.sph";
+import "editor.sph";
+import "platformer.sph";
+
+fn bf_scene_gameplay(): i32 { return 1; }
+fn bf_scene_editor(): i32   { return 2; }
+fn bf_scene_victory(): i32  { return 3; }
+
+fn bf_tile_grid_null(): SpTileGrid {
+    unsafe { return SpTileGrid { cols: 0, rows: 0, tile_size: 16, tiles: 0 as *i32 }; }
+}
+
+fn bf_texture_null(): SpTexture {
+    unsafe { return SpTexture { id: 0, width: 0, height: 0, pixels: 0 as *i32 }; }
+}
+
+fn bf_editor_null(): BfLevelEditor {
+    unsafe {
+        return BfLevelEditor {
+            active_brush: 1, hover_col: 0, hover_row: 0,
+            status_message: "", message_timer: 0.0 as f32,
+            request_playtest: false, playtest_x: 0.0 as f32, playtest_y: 0.0 as f32,
+            undo_cols: 0 as *i32, undo_rows: 0 as *i32,
+            undo_olds: 0 as *i32, undo_news: 0 as *i32,
+            undo_count: 0, redo_count: 0,
+        };
+    }
+}
+
+fn bf_game_null(): BfGame {
+    unsafe {
+        let ep: SpParticle = sp_particle_inactive();
+        let sg = SpSpatialGrid {
+            cell_size: 64, cols: 0, rows: 0, total_cells: 0,
+            counts_buf: 0 as *i32, entries_buf: 0 as *i32, max_per_cell: 16,
+        };
+        let lm = SpLightmap {
+            width: 0, height: 0, total_pixels: 0,
+            r_buf: 0 as *f32, g_buf: 0 as *f32, b_buf: 0 as *f32,
+        };
+        let fb = SpFmtBuf { ptr: 0 as *u8, len: 0 as i64, cap: 0 as i64 };
+        let ee: BfEntity = bf_entity_create_empty(0);
+        return BfGame {
+            player: ee, enemy_1: ee, enemy_2: ee, drone: ee,
+            turret: ee, bullet: ee, boss: ee, platform: ee, checkpoint: ee,
+            p0: ep, p1: ep, p2: ep, p3: ep, p4: ep, p5: ep, p6: ep, p7: ep,
+            p8: ep, p9: ep, p10: ep, p11: ep, p12: ep, p13: ep, p14: ep, p15: ep,
+            particle_cfg: sp_particle_config_default(),
+            level_idx: 0, camera_x: 0.0 as f32, camera_y: 0.0 as f32,
+            score: 0, coins: 0, is_level_cleared: false, is_game_over: false,
+            cloud_scroll: 0.0 as f32, jump_buffer_timer: 0.0 as f32,
+            hitstop_timer: 0.0 as f32, shake_intensity: 0.0 as f32,
+            shake_offset_x: 0.0 as f32, shake_offset_y: 0.0 as f32,
+            checkpoint_x: 0.0 as f32, checkpoint_y: 0.0 as f32,
+            spatial_grid: sg, lightmap: lm, title_buf: fb,
+            torch_timer: 0.0 as f32, boss_music_started: false,
+            biome: 0, has_lighting: false,
+        };
+    }
+}
+
+class BigfootApp implements SpGameApp {
+    map: SpTileGrid,
+    atlas: SpTexture,
+    editor: BfLevelEditor,
+    game: BfGame,
+    scene: i32,
+    level_index: i32,
+    resources_ready: bool,
+
+    fn on_init(ctx: *SpEngineContext): Result<bool, SpError> {
+        unsafe {
+            sp_log_info((*ctx).logger, "Bigfoot", "Initializing Bigfoot Platformer on Framework v0.2.0...");
+            this.map = sp_tile_grid_create(bf_level_cols(), bf_level_rows(), 16);
+            this.atlas = bf_generate_sprite_atlas();
+            this.editor = bf_editor_create();
+            this.level_index = 0;
+            this.scene = bf_scene_gameplay();
+            this.game = bf_game_create(this.level_index, this.map);
+            this.resources_ready = true;
+            sp_log_info((*ctx).logger, "Bigfoot", "Bigfoot resources ready. Entering main loop.");
+        }
+        return Ok(true);
+    }
+
+    fn on_fixed_update(ctx: *SpEngineContext, fixed_dt: f32): void {
+        // Bigfoot steps smoothly in on_update with clamped frame dt <= 0.05s
+    }
+
+    fn on_update(ctx: *SpEngineContext, dt: f32): void {
+        if (!this.resources_ready) { return; }
+        unsafe {
+            if (sp_raw_just_pressed((*ctx).input, sp_key_f11())) {
+                sp_window_toggle_fullscreen((*ctx).window);
+            }
+
+            if (sp_raw_just_pressed((*ctx).input, sp_key_tab()) || sp_raw_just_pressed((*ctx).input, sp_key_e())) {
+                if (this.scene == bf_scene_editor()) {
+                    this.scene = bf_scene_gameplay();
+                } else {
+                    this.scene = bf_scene_editor();
+                }
+            }
+
+            if (sp_raw_just_pressed((*ctx).input, sp_key_r())) {
+                if (this.scene == bf_scene_victory()) {
+                    this.level_index = 0;
+                }
+                bf_game_destroy(this.game);
+                this.game = bf_game_create(this.level_index, this.map);
+                this.scene = bf_scene_gameplay();
+            }
+
+            if (this.game.is_level_cleared && sp_raw_just_pressed((*ctx).input, sp_key_enter())) {
+                let prev_score: i32 = this.game.score;
+                let prev_coins: i32 = this.game.coins;
+                let prev_hp: i32 = this.game.player.health;
+                this.level_index = this.level_index + 1;
+                bf_game_destroy(this.game);
+                this.game = bf_game_create(this.level_index, this.map);
+                this.game.score = prev_score;
+                this.game.coins = prev_coins;
+                this.game.player.health = prev_hp;
+            }
+
+            if (this.scene == bf_scene_editor()) {
+                bf_editor_update(this.editor, this.map, (*ctx).input, dt);
+                if (this.editor.request_playtest) {
+                    this.game.player.pos_x = this.editor.playtest_x;
+                    this.game.player.pos_y = this.editor.playtest_y;
+                    this.game.player.vel_x = 0.0 as f32;
+                    this.game.player.vel_y = 0.0 as f32;
+                    this.scene = bf_scene_gameplay();
+                }
+            } else if (this.scene == bf_scene_gameplay()) {
+                bf_game_update(this.game, this.map, (*ctx).input, dt);
+            }
+        }
+    }
+
+    fn on_render(ctx: *SpEngineContext): void {
+        if (!this.resources_ready) { return; }
+        unsafe {
+            if (!(*ctx).canvas.is_valid) { return; }
+            if (this.scene == bf_scene_victory()) {
+                sp_canvas_clear((*ctx).canvas, sp_color_to_u32(sp_color(15, 30, 50, 255)));
+                sp_canvas_draw_text((*ctx).canvas, 180, 160, "CONGRATULATIONS!", sp_col_yellow(), 2);
+                sp_canvas_draw_text((*ctx).canvas, 160, 210, "YOU CONQUERED ALL LEVELS!", sp_col_white(), 1);
+                sp_fmt_reset((*ctx).hud_buf);
+                sp_fmt_append_str((*ctx).hud_buf, "FINAL SCORE: ");
+                sp_fmt_append_i32((*ctx).hud_buf, this.game.score);
+                sp_canvas_draw_fmt_buf((*ctx).canvas, 190, 250, (*ctx).hud_buf, sp_col_cyan(), 2);
+                sp_canvas_draw_text((*ctx).canvas, 200, 310, "PRESS [R] TO PLAY AGAIN", sp_col_light_gray(), 1);
+            } else {
+                bf_game_render((*ctx).canvas, this.atlas, this.game, this.map, (*ctx).stats.fps, (*ctx).hud_buf);
+                if (this.scene == bf_scene_editor()) {
+                    bf_editor_render((*ctx).canvas, this.editor, this.map);
+                }
+            }
+        }
+    }
+
+    fn on_shutdown(ctx: *SpEngineContext): void {
+        if (!this.resources_ready) { return; }
+        unsafe {
+            sp_log_info((*ctx).logger, "Bigfoot", "Shutting down Bigfoot Platformer resources...");
+        }
+        bf_game_destroy(this.game);
+        bf_editor_destroy(this.editor);
+        sp_tile_grid_destroy(this.map);
+        sp_texture_destroy(this.atlas);
+        this.resources_ready = false;
+    }
+}
+
+fn main(): i32 {
+    mut cfg: SpEngineConfig = sp_config_default();
+    cfg.app_title = "SantientPHP Engine - Bigfoot Platformer v1.0.0";
+    cfg.window_width = 640;
+    cfg.window_height = 480;
+    cfg.render_width = 640;
+    cfg.render_height = 480;
+    cfg.target_fps = 60;
+    cfg.renderer = sp_renderer_auto();
+    cfg.audio_enabled = true;
+    cfg.console_log = false;
+    cfg.file_log = true;
+    cfg.log_file_path = "santient_engine.log";
+
+    mut app = new BigfootApp();
+    app.map = bf_tile_grid_null();
+    app.atlas = bf_texture_null();
+    app.editor = bf_editor_null();
+    app.game = bf_game_null();
+    app.scene = bf_scene_gameplay();
+    app.level_index = 0;
+    app.resources_ready = false;
+
+    return sp_engine_run(cfg, app);
+}

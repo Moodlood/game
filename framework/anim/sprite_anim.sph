@@ -1,0 +1,117 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Data-Driven Sprite Animation Stepper
+// Game-agnostic clip playback; games supply their own SpAnimClipDesc metadata.
+// ============================================================================
+
+import "../math/vec.sph";
+import "../math/geom.sph";
+
+struct SpAnimClipDesc {
+    clip_id: i32,
+    frame_count: i32,
+    frame_duration: f32,
+    start_x: i32,
+    start_y: i32,
+    frame_w: i32,
+    frame_h: i32,
+    stride_x: i32,
+    looping: bool,
+}
+
+fn sp_anim_clip_desc(clip_id: i32, frame_count: i32, frame_duration: f32,
+                      start_x: i32, start_y: i32, frame_w: i32, frame_h: i32,
+                      stride_x: i32, looping: bool): SpAnimClipDesc {
+    return SpAnimClipDesc {
+        clip_id: clip_id,
+        frame_count: frame_count,
+        frame_duration: frame_duration,
+        start_x: start_x,
+        start_y: start_y,
+        frame_w: frame_w,
+        frame_h: frame_h,
+        stride_x: stride_x,
+        looping: looping,
+    };
+}
+
+struct SpAnimState {
+    clip_id: i32,
+    frame: i32,
+    timer: f32,
+    speed: f32,
+    flip_x: bool,
+    is_playing: bool,
+}
+
+fn sp_anim_state_create(initial_clip: i32): SpAnimState {
+    return SpAnimState {
+        clip_id: initial_clip,
+        frame: 0,
+        timer: 0.0 as f32,
+        speed: 1.0 as f32,
+        flip_x: false,
+        is_playing: true,
+    };
+}
+
+fn sp_anim_play(state: SpAnimState, clip_id: i32): SpAnimState {
+    if (state.clip_id == clip_id && state.is_playing) {
+        return state;
+    }
+    return SpAnimState {
+        clip_id: clip_id,
+        frame: 0,
+        timer: 0.0 as f32,
+        speed: state.speed,
+        flip_x: state.flip_x,
+        is_playing: true,
+    };
+}
+
+fn sp_anim_update_with_desc(state: SpAnimState, desc: SpAnimClipDesc, dt: f32): SpAnimState {
+    if (!state.is_playing || desc.frame_count <= 1 || desc.frame_duration <= (0.0 as f32)) {
+        return state;
+    }
+
+    mut next_timer: f32 = state.timer + dt * state.speed;
+    mut next_frame: i32 = state.frame;
+    mut still_playing: bool = state.is_playing;
+
+    while (next_timer >= desc.frame_duration) {
+        next_timer = next_timer - desc.frame_duration;
+        next_frame = next_frame + 1;
+        if (next_frame >= desc.frame_count) {
+            if (desc.looping) {
+                next_frame = 0;
+            } else {
+                next_frame = desc.frame_count - 1;
+                still_playing = false;
+                next_timer = 0.0 as f32;
+            }
+        }
+    }
+
+    return SpAnimState {
+        clip_id: state.clip_id,
+        frame: next_frame,
+        timer: next_timer,
+        speed: state.speed,
+        flip_x: state.flip_x,
+        is_playing: still_playing,
+    };
+}
+
+fn sp_anim_get_frame_rect(state: SpAnimState, desc: SpAnimClipDesc): SpRecti {
+    mut f: i32 = state.frame;
+    if (f < 0) { f = 0; }
+    if (f >= desc.frame_count && desc.frame_count > 0) { f = desc.frame_count - 1; }
+    return SpRecti {
+        x: desc.start_x + f * desc.stride_x,
+        y: desc.start_y,
+        w: desc.frame_w,
+        h: desc.frame_h,
+    };
+}
+

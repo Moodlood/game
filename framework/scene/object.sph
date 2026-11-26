@@ -1,0 +1,474 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Generational IDs & GameObject Hierarchy
+// Zero-leak SoA metadata pool, O(1) intrusive tree links & cycle prevention.
+// Heap-allocated SpObjectTable + *i32 flags + sp_byte_get/set for sphc v0.2.2 safety.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+
+struct SpEntityId {
+    index: i32,
+    generation: i32,
+}
+
+fn sp_entity_null(): SpEntityId {
+    return SpEntityId { index: -1, generation: 0 };
+}
+
+fn sp_entity_is_null(id: SpEntityId): bool {
+    return id.index < 0;
+}
+
+fn sp_entity_eq(a: SpEntityId, b: SpEntityId): bool {
+    return a.index == b.index && a.generation == b.generation;
+}
+
+fn sp_obj_name_stride(): i32 { return 32; }
+
+struct SpObjectTable {
+    capacity: i32,
+    high_water: i32,
+    live_count: i32,
+    free_top: i32,
+    free_list: *i32,
+
+    generations: *i32,
+    alive: *i32,
+    active: *i32,
+    visible: *i32,
+    persistent: *i32,
+    pending_destroy: *i32,
+
+    tags: *i32,
+    layers: *i32,
+    names: *u8,
+
+    parents: *i32,
+    first_children: *i32,
+    next_siblings: *i32,
+    prev_siblings: *i32,
+}
+
+fn sp_obj_write_name(names_ptr: *u8, slot: i32, label: string): void {
+    let stride: i64 = sp_obj_name_stride() as i64;
+    mut len: i64 = sph_string_len(label);
+    if (len > (stride - (1 as i64))) { len = stride - (1 as i64); }
+    let base_off: i64 = (slot as i64) * stride;
+    unsafe {
+        mut i: i64 = 0 as i64;
+        while (i < len) {
+            let ch: i32 = sph_string_char_at(label, i);
+            sp_byte_set(names_ptr as *void, base_off + i, ch);
+            i = i + (1 as i64);
+        }
+        sp_byte_set(names_ptr as *void, base_off + len, 0);
+    }
+}
+
+fn sp_obj_is_alive(tbl: *SpObjectTable, id: SpEntityId): bool {
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return false; }
+        if (id.index < 0 || id.index >= (*tbl).capacity) { return false; }
+        let off4: i64 = (id.index as i64) * (4 as i64);
+        if ((*(((((*tbl).alive) as i64) + off4) as *i32)) == 0) { return false; }
+        let gen: i32 = *(((((*tbl).generations) as i64) + off4) as *i32);
+        return gen == id.generation;
+    }
+}
+
+fn sp_obj_get_name_ptr(tbl: *SpObjectTable, id: SpEntityId): *u8 {
+    unsafe {
+        if (!sp_obj_is_alive(tbl, id)) { return 0 as *u8; }
+        let stride: i64 = sp_obj_name_stride() as i64;
+        return ((((*tbl).names) as i64) + ((id.index as i64) * stride)) as *u8;
+    }
+}
+
+fn sp_object_table_create(max_entities: i32): *SpObjectTable {
+    mut cap: i32 = max_entities;
+    if (cap < 16) { cap = 16; }
+    let i32_bytes: i64 = (cap as i64) * (4 as i64);
+    let name_bytes: i64 = (cap as i64) * (sp_obj_name_stride() as i64) + (8 as i64);
+
+    unsafe {
+        let tbl: *SpObjectTable = sph_alloc(sizeof(SpObjectTable) as i64) as *SpObjectTable;
+        (*tbl).capacity = cap;
+        (*tbl).high_water = 0;
+        (*tbl).live_count = 0;
+        (*tbl).free_top = 0;
+        (*tbl).free_list = sph_alloc(i32_bytes) as *i32;
+        (*tbl).generations = sph_alloc(i32_bytes) as *i32;
+        (*tbl).alive = sph_alloc(i32_bytes) as *i32;
+        (*tbl).active = sph_alloc(i32_bytes) as *i32;
+        (*tbl).visible = sph_alloc(i32_bytes) as *i32;
+        (*tbl).persistent = sph_alloc(i32_bytes) as *i32;
+        (*tbl).pending_destroy = sph_alloc(i32_bytes) as *i32;
+        (*tbl).tags = sph_alloc(i32_bytes) as *i32;
+        (*tbl).layers = sph_alloc(i32_bytes) as *i32;
+        (*tbl).names = sph_alloc(name_bytes) as *u8;
+        memset((*tbl).names as *void, 0, name_bytes);
+        (*tbl).parents = sph_alloc(i32_bytes) as *i32;
+        (*tbl).first_children = sph_alloc(i32_bytes) as *i32;
+        (*tbl).next_siblings = sph_alloc(i32_bytes) as *i32;
+        (*tbl).prev_siblings = sph_alloc(i32_bytes) as *i32;
+
+        mut i: i32 = 0;
+        while (i < cap) {
+            let off4: i64 = (i as i64) * (4 as i64);
+            *(((((*tbl).generations) as i64) + off4) as *i32) = 1;
+            *(((((*tbl).alive) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).active) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).visible) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).persistent) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).pending_destroy) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).tags) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).layers) as i64) + off4) as *i32) = 0;
+            *(((((*tbl).parents) as i64) + off4) as *i32) = -1;
+            *(((((*tbl).first_children) as i64) + off4) as *i32) = -1;
+            *(((((*tbl).next_siblings) as i64) + off4) as *i32) = -1;
+            *(((((*tbl).prev_siblings) as i64) + off4) as *i32) = -1;
+            i = i + 1;
+        }
+        return tbl;
+    }
+}
+
+fn sp_object_table_destroy(tbl: *SpObjectTable): void {
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return; }
+        if ((((*tbl).free_list) as i64) != (0 as i64)) { sph_free((*tbl).free_list as *void); }
+        if ((((*tbl).generations) as i64) != (0 as i64)) { sph_free((*tbl).generations as *void); }
+        if ((((*tbl).alive) as i64) != (0 as i64)) { sph_free((*tbl).alive as *void); }
+        if ((((*tbl).active) as i64) != (0 as i64)) { sph_free((*tbl).active as *void); }
+        if ((((*tbl).visible) as i64) != (0 as i64)) { sph_free((*tbl).visible as *void); }
+        if ((((*tbl).persistent) as i64) != (0 as i64)) { sph_free((*tbl).persistent as *void); }
+        if ((((*tbl).pending_destroy) as i64) != (0 as i64)) { sph_free((*tbl).pending_destroy as *void); }
+        if ((((*tbl).tags) as i64) != (0 as i64)) { sph_free((*tbl).tags as *void); }
+        if ((((*tbl).layers) as i64) != (0 as i64)) { sph_free((*tbl).layers as *void); }
+        if ((((*tbl).names) as i64) != (0 as i64)) { sph_free((*tbl).names as *void); }
+        if ((((*tbl).parents) as i64) != (0 as i64)) { sph_free((*tbl).parents as *void); }
+        if ((((*tbl).first_children) as i64) != (0 as i64)) { sph_free((*tbl).first_children as *void); }
+        if ((((*tbl).next_siblings) as i64) != (0 as i64)) { sph_free((*tbl).next_siblings as *void); }
+        if ((((*tbl).prev_siblings) as i64) != (0 as i64)) { sph_free((*tbl).prev_siblings as *void); }
+        sph_free(tbl as *void);
+    }
+}
+
+fn sp_obj_slot_id(tbl: *SpObjectTable, slot: i32): SpEntityId {
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return sp_entity_null(); }
+        if (slot < 0 || slot >= (*tbl).capacity) { return sp_entity_null(); }
+        let gen: i32 = *(((((*tbl).generations) as i64) + ((slot as i64) * (4 as i64))) as *i32);
+        return SpEntityId { index: slot, generation: gen };
+    }
+}
+
+fn sp_obj_create(tbl: *SpObjectTable, name: string): SpEntityId {
+    mut slot: i32 = -1;
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return sp_entity_null(); }
+        if ((*tbl).free_top > 0) {
+            (*tbl).free_top = (*tbl).free_top - 1;
+            slot = *(((((*tbl).free_list) as i64) + (((*tbl).free_top as i64) * (4 as i64))) as *i32);
+        } else if ((*tbl).high_water < (*tbl).capacity) {
+            slot = (*tbl).high_water;
+            (*tbl).high_water = (*tbl).high_water + 1;
+        }
+        if (slot < 0) {
+            return sp_entity_null();
+        }
+
+        let off4: i64 = (slot as i64) * (4 as i64);
+        *(((((*tbl).alive) as i64) + off4) as *i32) = 1;
+        *(((((*tbl).active) as i64) + off4) as *i32) = 1;
+        *(((((*tbl).visible) as i64) + off4) as *i32) = 1;
+        *(((((*tbl).persistent) as i64) + off4) as *i32) = 0;
+        *(((((*tbl).pending_destroy) as i64) + off4) as *i32) = 0;
+        *(((((*tbl).tags) as i64) + off4) as *i32) = 0;
+        *(((((*tbl).layers) as i64) + off4) as *i32) = 0;
+        *(((((*tbl).parents) as i64) + off4) as *i32) = -1;
+        *(((((*tbl).first_children) as i64) + off4) as *i32) = -1;
+        *(((((*tbl).next_siblings) as i64) + off4) as *i32) = -1;
+        *(((((*tbl).prev_siblings) as i64) + off4) as *i32) = -1;
+        sp_obj_write_name((*tbl).names, slot, name);
+        (*tbl).live_count = (*tbl).live_count + 1;
+
+        let gen: i32 = *(((((*tbl).generations) as i64) + off4) as *i32);
+        return SpEntityId { index: slot, generation: gen };
+    }
+}
+
+fn sp_obj_set_active(tbl: *SpObjectTable, id: SpEntityId, val: bool): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    mut b: i32 = 0;
+    if (val) { b = 1; }
+    unsafe { *(((((*tbl).active) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = b; }
+}
+
+fn sp_obj_is_active(tbl: *SpObjectTable, id: SpEntityId): bool {
+    if (!sp_obj_is_alive(tbl, id)) { return false; }
+    unsafe { return (*(((((*tbl).active) as i64) + ((id.index as i64) * (4 as i64))) as *i32)) != 0; }
+}
+
+fn sp_obj_is_active_in_hierarchy(tbl: *SpObjectTable, id: SpEntityId): bool {
+    if (!sp_obj_is_alive(tbl, id)) { return false; }
+    mut cur: i32 = id.index;
+    mut steps: i32 = 0;
+    unsafe {
+        while (cur >= 0 && steps < (*tbl).capacity) {
+            let off4: i64 = (cur as i64) * (4 as i64);
+            if ((*(((((*tbl).active) as i64) + off4) as *i32)) == 0) {
+                return false;
+            }
+            cur = *(((((*tbl).parents) as i64) + off4) as *i32);
+            steps = steps + 1;
+        }
+    }
+    return true;
+}
+
+fn sp_obj_set_visible(tbl: *SpObjectTable, id: SpEntityId, val: bool): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    mut b: i32 = 0;
+    if (val) { b = 1; }
+    unsafe { *(((((*tbl).visible) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = b; }
+}
+
+fn sp_obj_is_visible(tbl: *SpObjectTable, id: SpEntityId): bool {
+    if (!sp_obj_is_alive(tbl, id)) { return false; }
+    unsafe { return (*(((((*tbl).visible) as i64) + ((id.index as i64) * (4 as i64))) as *i32)) != 0; }
+}
+
+fn sp_obj_set_persistent(tbl: *SpObjectTable, id: SpEntityId, val: bool): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    mut b: i32 = 0;
+    if (val) { b = 1; }
+    unsafe { *(((((*tbl).persistent) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = b; }
+}
+
+fn sp_obj_is_persistent(tbl: *SpObjectTable, id: SpEntityId): bool {
+    if (!sp_obj_is_alive(tbl, id)) { return false; }
+    unsafe { return (*(((((*tbl).persistent) as i64) + ((id.index as i64) * (4 as i64))) as *i32)) != 0; }
+}
+
+fn sp_obj_set_tag(tbl: *SpObjectTable, id: SpEntityId, tag: i32): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    unsafe { *(((((*tbl).tags) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = tag; }
+}
+
+fn sp_obj_get_tag(tbl: *SpObjectTable, id: SpEntityId): i32 {
+    if (!sp_obj_is_alive(tbl, id)) { return 0; }
+    unsafe { return *(((((*tbl).tags) as i64) + ((id.index as i64) * (4 as i64))) as *i32); }
+}
+
+fn sp_obj_set_layer(tbl: *SpObjectTable, id: SpEntityId, layer: i32): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    unsafe { *(((((*tbl).layers) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = layer; }
+}
+
+fn sp_obj_get_layer(tbl: *SpObjectTable, id: SpEntityId): i32 {
+    if (!sp_obj_is_alive(tbl, id)) { return 0; }
+    unsafe { return *(((((*tbl).layers) as i64) + ((id.index as i64) * (4 as i64))) as *i32); }
+}
+
+fn sp_obj_set_name(tbl: *SpObjectTable, id: SpEntityId, name: string): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    unsafe { sp_obj_write_name((*tbl).names, id.index, name); }
+}
+
+fn sp_obj_name_eq(tbl: *SpObjectTable, id: SpEntityId, target: string): bool {
+    if (!sp_obj_is_alive(tbl, id)) { return false; }
+    let tlen: i64 = sph_string_len(target);
+    let stride: i64 = sp_obj_name_stride() as i64;
+    if (tlen >= stride) { return false; }
+    unsafe {
+        let base_off: i64 = (id.index as i64) * stride;
+        let names_void: *void = (*tbl).names as *void;
+        mut i: i64 = 0 as i64;
+        while (i < tlen) {
+            let a: i32 = sp_byte_get(names_void, base_off + i);
+            let b: i32 = sph_string_char_at(target, i);
+            if (a != b) { return false; }
+            i = i + (1 as i64);
+        }
+        return sp_byte_get(names_void, base_off + tlen) == 0;
+    }
+}
+
+fn sp_obj_detach_from_parent_slot(tbl: *SpObjectTable, c: i32): void {
+    unsafe {
+        let p: i32 = *(((((*tbl).parents) as i64) + ((c as i64) * (4 as i64))) as *i32);
+        if (p < 0) { return; }
+        let prev: i32 = *(((((*tbl).prev_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32);
+        let next: i32 = *(((((*tbl).next_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32);
+
+        if (prev >= 0) {
+            *(((((*tbl).next_siblings) as i64) + ((prev as i64) * (4 as i64))) as *i32) = next;
+        } else {
+            *(((((*tbl).first_children) as i64) + ((p as i64) * (4 as i64))) as *i32) = next;
+        }
+        if (next >= 0) {
+            *(((((*tbl).prev_siblings) as i64) + ((next as i64) * (4 as i64))) as *i32) = prev;
+        }
+
+        *(((((*tbl).parents) as i64) + ((c as i64) * (4 as i64))) as *i32) = -1;
+        *(((((*tbl).prev_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32) = -1;
+        *(((((*tbl).next_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32) = -1;
+    }
+}
+
+fn sp_obj_would_cycle(tbl: *SpObjectTable, child_slot: i32, parent_slot: i32): bool {
+    if (parent_slot < 0) { return false; }
+    if (child_slot == parent_slot) { return true; }
+    mut cur: i32 = parent_slot;
+    mut steps: i32 = 0;
+    unsafe {
+        while (cur >= 0 && steps < (*tbl).capacity) {
+            if (cur == child_slot) { return true; }
+            cur = *(((((*tbl).parents) as i64) + ((cur as i64) * (4 as i64))) as *i32);
+            steps = steps + 1;
+        }
+    }
+    return false;
+}
+
+fn sp_obj_set_parent(tbl: *SpObjectTable, child: SpEntityId, parent: SpEntityId): bool {
+    if (!sp_obj_is_alive(tbl, child)) { return false; }
+    let c: i32 = child.index;
+
+    if (sp_entity_is_null(parent)) {
+        sp_obj_detach_from_parent_slot(tbl, c);
+        return true;
+    }
+
+    if (!sp_obj_is_alive(tbl, parent)) { return false; }
+    let p: i32 = parent.index;
+    if (sp_obj_would_cycle(tbl, c, p)) { return false; }
+
+    sp_obj_detach_from_parent_slot(tbl, c);
+    unsafe {
+        let old_first: i32 = *(((((*tbl).first_children) as i64) + ((p as i64) * (4 as i64))) as *i32);
+        *(((((*tbl).parents) as i64) + ((c as i64) * (4 as i64))) as *i32) = p;
+        *(((((*tbl).prev_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32) = -1;
+        *(((((*tbl).next_siblings) as i64) + ((c as i64) * (4 as i64))) as *i32) = old_first;
+        if (old_first >= 0) {
+            *(((((*tbl).prev_siblings) as i64) + ((old_first as i64) * (4 as i64))) as *i32) = c;
+        }
+        *(((((*tbl).first_children) as i64) + ((p as i64) * (4 as i64))) as *i32) = c;
+    }
+    return true;
+}
+
+fn sp_obj_get_parent(tbl: *SpObjectTable, id: SpEntityId): SpEntityId {
+    if (!sp_obj_is_alive(tbl, id)) { return sp_entity_null(); }
+    unsafe {
+        let p: i32 = *(((((*tbl).parents) as i64) + ((id.index as i64) * (4 as i64))) as *i32);
+        if (p < 0) { return sp_entity_null(); }
+        return sp_obj_slot_id(tbl, p);
+    }
+}
+
+fn sp_obj_get_first_child(tbl: *SpObjectTable, id: SpEntityId): SpEntityId {
+    if (!sp_obj_is_alive(tbl, id)) { return sp_entity_null(); }
+    unsafe {
+        let fc: i32 = *(((((*tbl).first_children) as i64) + ((id.index as i64) * (4 as i64))) as *i32);
+        if (fc < 0) { return sp_entity_null(); }
+        return sp_obj_slot_id(tbl, fc);
+    }
+}
+
+fn sp_obj_get_next_sibling(tbl: *SpObjectTable, id: SpEntityId): SpEntityId {
+    if (!sp_obj_is_alive(tbl, id)) { return sp_entity_null(); }
+    unsafe {
+        let ns: i32 = *(((((*tbl).next_siblings) as i64) + ((id.index as i64) * (4 as i64))) as *i32);
+        if (ns < 0) { return sp_entity_null(); }
+        return sp_obj_slot_id(tbl, ns);
+    }
+}
+
+fn sp_obj_destroy_deferred(tbl: *SpObjectTable, id: SpEntityId): void {
+    if (!sp_obj_is_alive(tbl, id)) { return; }
+    unsafe { *(((((*tbl).pending_destroy) as i64) + ((id.index as i64) * (4 as i64))) as *i32) = 1; }
+}
+
+fn sp_obj_destroy_slot_recursive(tbl: *SpObjectTable, slot: i32): i32 {
+    unsafe {
+        if (slot < 0 || slot >= (*tbl).capacity) { return 0; }
+        let off4: i64 = (slot as i64) * (4 as i64);
+        if ((*(((((*tbl).alive) as i64) + off4) as *i32)) == 0) { return 0; }
+
+        mut count: i32 = 0;
+        mut child: i32 = *(((((*tbl).first_children) as i64) + off4) as *i32);
+        while (child >= 0) {
+            let next: i32 = *(((((*tbl).next_siblings) as i64) + ((child as i64) * (4 as i64))) as *i32);
+            count = count + sp_obj_destroy_slot_recursive(tbl, child);
+            child = next;
+        }
+
+        sp_obj_detach_from_parent_slot(tbl, slot);
+        *(((((*tbl).first_children) as i64) + off4) as *i32) = -1;
+        *(((((*tbl).alive) as i64) + off4) as *i32) = 0;
+        *(((((*tbl).pending_destroy) as i64) + off4) as *i32) = 0;
+
+        let gen_ptr: *i32 = ((((*tbl).generations) as i64) + off4) as *i32;
+        *gen_ptr = (*gen_ptr) + 1;
+
+        *(((((*tbl).free_list) as i64) + (((*tbl).free_top as i64) * (4 as i64))) as *i32) = slot;
+        (*tbl).free_top = (*tbl).free_top + 1;
+        (*tbl).live_count = (*tbl).live_count - 1;
+        return count + 1;
+    }
+}
+
+fn sp_obj_flush_destroyed(tbl: *SpObjectTable): i32 {
+    mut total: i32 = 0;
+    mut i: i32 = 0;
+    unsafe {
+        while (i < (*tbl).high_water) {
+            let off4: i64 = (i as i64) * (4 as i64);
+            let al: i32 = *(((((*tbl).alive) as i64) + off4) as *i32);
+            let pd: i32 = *(((((*tbl).pending_destroy) as i64) + off4) as *i32);
+            if (al != 0 && pd != 0) {
+                total = total + sp_obj_destroy_slot_recursive(tbl, i);
+            }
+            i = i + 1;
+        }
+    }
+    return total;
+}
+
+fn sp_obj_find_by_name(tbl: *SpObjectTable, name: string): SpEntityId {
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return sp_entity_null(); }
+        mut i: i32 = 0;
+        while (i < (*tbl).high_water) {
+            let candidate: SpEntityId = sp_obj_slot_id(tbl, i);
+            if (sp_obj_name_eq(tbl, candidate, name)) {
+                return candidate;
+            }
+            i = i + 1;
+        }
+    }
+    return sp_entity_null();
+}
+
+fn sp_obj_find_by_tag(tbl: *SpObjectTable, tag: i32, out_ids: *SpEntityId, max_out: i32): i32 {
+    mut found: i32 = 0;
+    mut i: i32 = 0;
+    unsafe {
+        if ((tbl as i64) == (0 as i64)) { return 0; }
+        while (i < (*tbl).high_water && found < max_out) {
+            let id: SpEntityId = sp_obj_slot_id(tbl, i);
+            if (sp_obj_is_alive(tbl, id) && sp_obj_get_tag(tbl, id) == tag) {
+                let dst: *SpEntityId = ((out_ids as i64) + ((found as i64) * (8 as i64))) as *SpEntityId;
+                (*dst).index = id.index;
+                (*dst).generation = id.generation;
+                found = found + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return found;
+}

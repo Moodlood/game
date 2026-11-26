@@ -1,0 +1,92 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Skeletal 2D Extension Interface (FK & Blend)
+// Companion to SpAnimController for hierarchical 2D bone rigs.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+
+struct SpBone2D {
+    parent_idx: i32,
+    local_x: f32,
+    local_y: f32,
+    local_rot: f32,
+    world_x: f32,
+    world_y: f32,
+    world_rot: f32,
+    length: f32,
+}
+
+struct SpSkeleton2D {
+    bone_count: i32,
+    bone_cap: i32,
+    bones: *SpBone2D,
+}
+
+fn sp_skeleton_create(max_bones: i32): SpSkeleton2D {
+    mut cap: i32 = max_bones;
+    if (cap < 8) { cap = 8; }
+    let bsz: i64 = sizeof(SpBone2D) as i64;
+    unsafe {
+        let mem: *SpBone2D = sph_alloc((cap as i64) * bsz) as *SpBone2D;
+        return SpSkeleton2D { bone_count: 0, bone_cap: cap, bones: mem };
+    }
+}
+
+fn sp_skeleton_destroy(&sk: SpSkeleton2D): void {
+    unsafe {
+        if ((sk.bones as i64) != (0 as i64)) {
+            sph_free(sk.bones as *void);
+            sk.bones = 0 as *SpBone2D;
+        }
+    }
+    sk.bone_count = 0;
+}
+
+fn sp_skeleton_add_bone(sk: *SpSkeleton2D, parent_idx: i32, lx: f32, ly: f32, lrot: f32, len: f32): i32 {
+    unsafe {
+        if ((*sk).bone_count >= (*sk).bone_cap) { return -1; }
+        let idx: i32 = (*sk).bone_count;
+        let bsz: i64 = sizeof(SpBone2D) as i64;
+        let bp: *SpBone2D = (((*sk).bones as i64) + ((idx as i64) * bsz)) as *SpBone2D;
+        (*bp).parent_idx = parent_idx;
+        (*bp).local_x = lx;
+        (*bp).local_y = ly;
+        (*bp).local_rot = lrot;
+        (*bp).world_x = lx;
+        (*bp).world_y = ly;
+        (*bp).world_rot = lrot;
+        (*bp).length = len;
+        (*sk).bone_count = idx + 1;
+        return idx;
+    }
+}
+
+fn sp_skeleton_solve_fk(sk: *SpSkeleton2D, root_x: f32, root_y: f32, root_rot: f32): void {
+    unsafe {
+        let bsz: i64 = sizeof(SpBone2D) as i64;
+        mut i: i32 = 0;
+        while (i < (*sk).bone_count) {
+            let bp: *SpBone2D = (((*sk).bones as i64) + ((i as i64) * bsz)) as *SpBone2D;
+            let pid: i32 = (*bp).parent_idx;
+            mut px: f32 = root_x;
+            mut py: f32 = root_y;
+            mut pr: f32 = root_rot;
+            if (pid >= 0 && pid < i) {
+                let pp: *SpBone2D = (((*sk).bones as i64) + ((pid as i64) * bsz)) as *SpBone2D;
+                px = (*pp).world_x;
+                py = (*pp).world_y;
+                pr = (*pp).world_rot;
+            }
+            let c: f32 = sp_cos(pr);
+            let s: f32 = sp_sin(pr);
+            (*bp).world_x = px + ((*bp).local_x * c - (*bp).local_y * s);
+            (*bp).world_y = py + ((*bp).local_x * s + (*bp).local_y * c);
+            (*bp).world_rot = pr + (*bp).local_rot;
+            i = i + 1;
+        }
+    }
+}
+

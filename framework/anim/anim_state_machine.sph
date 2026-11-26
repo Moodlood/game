@@ -1,0 +1,437 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Animation State Machine & Events
+// Supports variable frame rects & durations, Once/Loop/PingPong playback,
+// parameter-driven transitions, crossfade metadata, sync groups, and
+// frame-triggered SpAnimEvent emission to SpEventBus.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/geom.sph";
+import "../scene/object.sph";
+import "../scene/events.sph";
+
+fn sp_anim_loop_once(): i32     { return 0; }
+fn sp_anim_loop_repeat(): i32   { return 1; }
+fn sp_anim_loop_pingpong(): i32 { return 2; }
+
+fn sp_anim_op_true(): i32  { return 0; }
+fn sp_anim_op_false(): i32 { return 1; }
+fn sp_anim_op_eq_i(): i32  { return 2; }
+fn sp_anim_op_gt_f(): i32  { return 3; }
+fn sp_anim_op_lt_f(): i32  { return 4; }
+
+struct SpAnimKeyFrame {
+    rect: SpRecti,
+    duration: f32,
+    event_id: i32, // 0 = none, >0 = emit SP_EV_ANIM_EVENT with i_arg1 = event_id
+}
+
+struct SpAnimClipEx {
+    id: i32,
+    used: bool,
+    loop_mode: i32,
+    sync_group: i32,
+    frame_count: i32,
+    frames: *SpAnimKeyFrame, // [32]
+}
+
+struct SpAnimStateNode {
+    id: i32,
+    used: bool,
+    clip_id: i32,
+    speed_mult: f32,
+    blend_duration: f32,
+}
+
+struct SpAnimTransition {
+    used: bool,
+    from_state: i32, // -1 = any state
+    to_state: i32,
+    param_idx: i32,
+    op: i32,
+    val_i: i32,
+    val_f: f32,
+    has_exit_time: bool,
+    duration: f32,
+}
+
+struct SpAnimParamSlot {
+    b_val: bool,
+    i_val: i32,
+    f_val: f32,
+}
+
+struct SpAnimController {
+    clip_cap: i32,
+    clips: *SpAnimClipEx,
+    state_cap: i32,
+    states: *SpAnimStateNode,
+    trans_cap: i32,
+    transitions: *SpAnimTransition,
+    params: *SpAnimParamSlot, // [32]
+
+    curr_state: i32,
+    prev_state: i32,
+    curr_frame: i32,
+    frame_dir: i32, // +1 or -1 for pingpong
+    timer: f32,
+    speed_scale: f32,
+    is_playing: bool,
+    finished: bool,
+
+    crossfade_time: f32,
+    crossfade_dur: f32,
+    crossfade_weight: f32, // 1.0 = fully curr_state, 0..1 blending from prev_state
+
+    owner_entity: SpEntityId,
+    event_bus: *SpEventBus,
+}
+
+fn sp_anim_ctrl_create(max_clips: i32, max_states: i32, max_trans: i32): SpAnimController {
+    mut cc: i32 = max_clips; if (cc < 8) { cc = 8; }
+    mut sc: i32 = max_states; if (sc < 8) { sc = 8; }
+    mut tc: i32 = max_trans; if (tc < 8) { tc = 8; }
+
+    let csz: i64 = sizeof(SpAnimClipEx) as i64;
+    let ssz: i64 = sizeof(SpAnimStateNode) as i64;
+    let tsz: i64 = sizeof(SpAnimTransition) as i64;
+    let psz: i64 = sizeof(SpAnimParamSlot) as i64;
+    let ksz: i64 = sizeof(SpAnimKeyFrame) as i64;
+
+    unsafe {
+        let cmem: *SpAnimClipEx = sph_alloc((cc as i64) * csz) as *SpAnimClipEx;
+        let smem: *SpAnimStateNode = sph_alloc((sc as i64) * ssz) as *SpAnimStateNode;
+        let tmem: *SpAnimTransition = sph_alloc((tc as i64) * tsz) as *SpAnimTransition;
+        let pmem: *SpAnimParamSlot = sph_alloc((32 as i64) * psz) as *SpAnimParamSlot;
+
+        mut i: i32 = 0;
+        while (i < cc) {
+            let cp: *SpAnimClipEx = ((cmem as i64) + ((i as i64) * csz)) as *SpAnimClipEx;
+            (*cp).id = i;
+            (*cp).used = false;
+            (*cp).loop_mode = sp_anim_loop_repeat();
+            (*cp).sync_group = 0;
+            (*cp).frame_count = 0;
+            (*cp).frames = sph_alloc((32 as i64) * ksz) as *SpAnimKeyFrame;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < sc) {
+            let sp: *SpAnimStateNode = ((smem as i64) + ((i as i64) * ssz)) as *SpAnimStateNode;
+            (*sp).id = i;
+            (*sp).used = false;
+            (*sp).clip_id = -1;
+            (*sp).speed_mult = 1.0 as f32;
+            (*sp).blend_duration = 0.0 as f32;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < tc) {
+            let tp: *SpAnimTransition = ((tmem as i64) + ((i as i64) * tsz)) as *SpAnimTransition;
+            (*tp).used = false;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 32) {
+            let pp: *SpAnimParamSlot = ((pmem as i64) + ((i as i64) * psz)) as *SpAnimParamSlot;
+            (*pp).b_val = false;
+            (*pp).i_val = 0;
+            (*pp).f_val = 0.0 as f32;
+            i = i + 1;
+        }
+
+        return SpAnimController {
+            clip_cap: cc, clips: cmem,
+            state_cap: sc, states: smem,
+            trans_cap: tc, transitions: tmem,
+            params: pmem,
+            curr_state: -1, prev_state: -1,
+            curr_frame: 0, frame_dir: 1,
+            timer: 0.0 as f32, speed_scale: 1.0 as f32,
+            is_playing: true, finished: false,
+            crossfade_time: 0.0 as f32, crossfade_dur: 0.0 as f32, crossfade_weight: 1.0 as f32,
+            owner_entity: sp_entity_null(),
+            event_bus: 0 as *SpEventBus,
+        };
+    }
+}
+
+fn sp_anim_ctrl_destroy(&ctrl: SpAnimController): void {
+    unsafe {
+        if ((ctrl.clips as i64) != (0 as i64)) {
+            let csz: i64 = sizeof(SpAnimClipEx) as i64;
+            mut i: i32 = 0;
+            while (i < ctrl.clip_cap) {
+                let cp: *SpAnimClipEx = ((ctrl.clips as i64) + ((i as i64) * csz)) as *SpAnimClipEx;
+                if (((*cp).frames as i64) != (0 as i64)) {
+                    sph_free((*cp).frames as *void);
+                    (*cp).frames = 0 as *SpAnimKeyFrame;
+                }
+                i = i + 1;
+            }
+            sph_free(ctrl.clips as *void);
+            ctrl.clips = 0 as *SpAnimClipEx;
+        }
+        if ((ctrl.states as i64) != (0 as i64)) { sph_free(ctrl.states as *void); ctrl.states = 0 as *SpAnimStateNode; }
+        if ((ctrl.transitions as i64) != (0 as i64)) { sph_free(ctrl.transitions as *void); ctrl.transitions = 0 as *SpAnimTransition; }
+        if ((ctrl.params as i64) != (0 as i64)) { sph_free(ctrl.params as *void); ctrl.params = 0 as *SpAnimParamSlot; }
+    }
+}
+
+fn sp_anim_ctrl_set_event_bus(ctrl: *SpAnimController, bus: *SpEventBus, owner: SpEntityId): void {
+    unsafe {
+        (*ctrl).event_bus = bus;
+        (*ctrl).owner_entity = owner;
+    }
+}
+
+fn sp_anim_ctrl_add_clip(ctrl: *SpAnimController, clip_id: i32, loop_mode: i32, sync_group: i32): bool {
+    unsafe {
+        if (clip_id < 0 || clip_id >= (*ctrl).clip_cap) { return false; }
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+        let cp: *SpAnimClipEx = (((*ctrl).clips as i64) + ((clip_id as i64) * csz)) as *SpAnimClipEx;
+        (*cp).used = true;
+        (*cp).loop_mode = loop_mode;
+        (*cp).sync_group = sync_group;
+        (*cp).frame_count = 0;
+        return true;
+    }
+}
+
+fn sp_anim_ctrl_add_frame(ctrl: *SpAnimController, clip_id: i32, rect: SpRecti, duration: f32): bool {
+    unsafe {
+        if (clip_id < 0 || clip_id >= (*ctrl).clip_cap) { return false; }
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+        let cp: *SpAnimClipEx = (((*ctrl).clips as i64) + ((clip_id as i64) * csz)) as *SpAnimClipEx;
+        if (!(*cp).used || (*cp).frame_count >= 32) { return false; }
+        let ksz: i64 = sizeof(SpAnimKeyFrame) as i64;
+        let kp: *SpAnimKeyFrame = (((*cp).frames as i64) + (((*cp).frame_count as i64) * ksz)) as *SpAnimKeyFrame;
+        (*kp).rect.x = rect.x;
+        (*kp).rect.y = rect.y;
+        (*kp).rect.w = rect.w;
+        (*kp).rect.h = rect.h;
+        (*kp).duration = duration;
+        (*kp).event_id = 0;
+        (*cp).frame_count = (*cp).frame_count + 1;
+        return true;
+    }
+}
+
+fn sp_anim_ctrl_set_frame_event(ctrl: *SpAnimController, clip_id: i32, frame_idx: i32, event_id: i32): void {
+    unsafe {
+        if (clip_id < 0 || clip_id >= (*ctrl).clip_cap) { return; }
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+        let cp: *SpAnimClipEx = (((*ctrl).clips as i64) + ((clip_id as i64) * csz)) as *SpAnimClipEx;
+        if (!(*cp).used || frame_idx < 0 || frame_idx >= (*cp).frame_count) { return; }
+        let ksz: i64 = sizeof(SpAnimKeyFrame) as i64;
+        let kp: *SpAnimKeyFrame = (((*cp).frames as i64) + ((frame_idx as i64) * ksz)) as *SpAnimKeyFrame;
+        (*kp).event_id = event_id;
+    }
+}
+
+fn sp_anim_ctrl_add_state(ctrl: *SpAnimController, state_id: i32, clip_id: i32, speed_mult: f32): bool {
+    unsafe {
+        if (state_id < 0 || state_id >= (*ctrl).state_cap) { return false; }
+        let ssz: i64 = sizeof(SpAnimStateNode) as i64;
+        let sp: *SpAnimStateNode = (((*ctrl).states as i64) + ((state_id as i64) * ssz)) as *SpAnimStateNode;
+        (*sp).used = true;
+        (*sp).clip_id = clip_id;
+        (*sp).speed_mult = speed_mult;
+        if ((*ctrl).curr_state < 0) { (*ctrl).curr_state = state_id; }
+        return true;
+    }
+}
+
+fn sp_anim_ctrl_add_transition(ctrl: *SpAnimController, trans: *SpAnimTransition): bool {
+    unsafe {
+        let tsz: i64 = sizeof(SpAnimTransition) as i64;
+        mut i: i32 = 0;
+        while (i < (*ctrl).trans_cap) {
+            let tp: *SpAnimTransition = (((*ctrl).transitions as i64) + ((i as i64) * tsz)) as *SpAnimTransition;
+            if (!(*tp).used) {
+                memcpy(tp as *void, trans as *void, tsz);
+                (*tp).used = true;
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sp_anim_ctrl_set_bool(ctrl: *SpAnimController, idx: i32, val: bool): void {
+    if (idx < 0 || idx >= 32) { return; }
+    unsafe {
+        let pp: *SpAnimParamSlot = (((*ctrl).params as i64) + ((idx as i64) * (sizeof(SpAnimParamSlot) as i64))) as *SpAnimParamSlot;
+        (*pp).b_val = val;
+    }
+}
+
+fn sp_anim_ctrl_set_i32(ctrl: *SpAnimController, idx: i32, val: i32): void {
+    if (idx < 0 || idx >= 32) { return; }
+    unsafe {
+        let pp: *SpAnimParamSlot = (((*ctrl).params as i64) + ((idx as i64) * (sizeof(SpAnimParamSlot) as i64))) as *SpAnimParamSlot;
+        (*pp).i_val = val;
+    }
+}
+
+fn sp_anim_ctrl_set_f32(ctrl: *SpAnimController, idx: i32, val: f32): void {
+    if (idx < 0 || idx >= 32) { return; }
+    unsafe {
+        let pp: *SpAnimParamSlot = (((*ctrl).params as i64) + ((idx as i64) * (sizeof(SpAnimParamSlot) as i64))) as *SpAnimParamSlot;
+        (*pp).f_val = val;
+    }
+}
+
+fn sp_anim_ctrl_enter_state(ctrl: *SpAnimController, to_state: i32, crossfade: f32): void {
+    unsafe {
+        if (to_state < 0 || to_state >= (*ctrl).state_cap || to_state == (*ctrl).curr_state) { return; }
+        let ssz: i64 = sizeof(SpAnimStateNode) as i64;
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+
+        mut preserve_phase: bool = false;
+        if ((*ctrl).curr_state >= 0) {
+            let old_s: *SpAnimStateNode = (((*ctrl).states as i64) + (((*ctrl).curr_state as i64) * ssz)) as *SpAnimStateNode;
+            let new_s: *SpAnimStateNode = (((*ctrl).states as i64) + ((to_state as i64) * ssz)) as *SpAnimStateNode;
+            if ((*old_s).clip_id >= 0 && (*new_s).clip_id >= 0) {
+                let oc: *SpAnimClipEx = (((*ctrl).clips as i64) + (((*old_s).clip_id as i64) * csz)) as *SpAnimClipEx;
+                let nc: *SpAnimClipEx = (((*ctrl).clips as i64) + (((*new_s).clip_id as i64) * csz)) as *SpAnimClipEx;
+                if ((*oc).sync_group > 0 && (*oc).sync_group == (*nc).sync_group && (*nc).frame_count > 0) {
+                    preserve_phase = true;
+                    (*ctrl).curr_frame = (*ctrl).curr_frame % (*nc).frame_count;
+                }
+            }
+        }
+
+        (*ctrl).prev_state = (*ctrl).curr_state;
+        (*ctrl).curr_state = to_state;
+        if (!preserve_phase) {
+            (*ctrl).curr_frame = 0;
+            (*ctrl).timer = 0.0 as f32;
+            (*ctrl).frame_dir = 1;
+        }
+        (*ctrl).finished = false;
+        (*ctrl).crossfade_dur = crossfade;
+        (*ctrl).crossfade_time = 0.0 as f32;
+        if (crossfade > sp_epsilon()) { (*ctrl).crossfade_weight = 0.0 as f32; }
+        else { (*ctrl).crossfade_weight = 1.0 as f32; }
+    }
+}
+
+fn sp_anim_eval_trans(ctrl: *SpAnimController, tp: *SpAnimTransition): bool {
+    unsafe {
+        if ((*tp).has_exit_time && !(*ctrl).finished) { return false; }
+        let idx: i32 = (*tp).param_idx;
+        if (idx < 0 || idx >= 32) { return false; }
+        let pp: *SpAnimParamSlot = (((*ctrl).params as i64) + ((idx as i64) * (sizeof(SpAnimParamSlot) as i64))) as *SpAnimParamSlot;
+        let op: i32 = (*tp).op;
+        if (op == sp_anim_op_true()) { return (*pp).b_val; }
+        if (op == sp_anim_op_false()) { return !(*pp).b_val; }
+        if (op == sp_anim_op_eq_i()) { return (*pp).i_val == (*tp).val_i; }
+        if (op == sp_anim_op_gt_f()) { return (*pp).f_val > (*tp).val_f; }
+        if (op == sp_anim_op_lt_f()) { return (*pp).f_val < (*tp).val_f; }
+        return false;
+    }
+}
+
+fn sp_anim_emit_frame_ev(ctrl: *SpAnimController, ev_id: i32): void {
+    unsafe {
+        if (ev_id <= 0 || ((*ctrl).event_bus as i64) == (0 as i64)) { return; }
+        mut ev: SpEvent = sp_event_make(sp_ev_anim_event(), 0, (*ctrl).owner_entity, sp_entity_null());
+        ev.i_arg0 = (*ctrl).curr_state;
+        ev.i_arg1 = ev_id;
+        sp_event_post_ptr((*ctrl).event_bus, ev);
+    }
+}
+
+fn sp_anim_ctrl_update(ctrl: *SpAnimController, dt: f32): void {
+    unsafe {
+        if ((ctrl as i64) == (0 as i64) || !(*ctrl).is_playing || (*ctrl).curr_state < 0) { return; }
+
+        // Advance crossfade blend weight
+        if ((*ctrl).crossfade_dur > sp_epsilon() && (*ctrl).crossfade_weight < (1.0 as f32)) {
+            (*ctrl).crossfade_time = (*ctrl).crossfade_time + dt;
+            (*ctrl).crossfade_weight = sp_clamp_f32((*ctrl).crossfade_time / (*ctrl).crossfade_dur, 0.0 as f32, 1.0 as f32);
+        }
+
+        // Advance current clip frame
+        let ssz: i64 = sizeof(SpAnimStateNode) as i64;
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+        let ksz: i64 = sizeof(SpAnimKeyFrame) as i64;
+        let st: *SpAnimStateNode = (((*ctrl).states as i64) + (((*ctrl).curr_state as i64) * ssz)) as *SpAnimStateNode;
+        if ((*st).used && (*st).clip_id >= 0 && (*st).clip_id < (*ctrl).clip_cap) {
+            let cp: *SpAnimClipEx = (((*ctrl).clips as i64) + (((*st).clip_id as i64) * csz)) as *SpAnimClipEx;
+            if ((*cp).used && (*cp).frame_count > 0) {
+                (*ctrl).timer = (*ctrl).timer + dt * (*ctrl).speed_scale * (*st).speed_mult;
+                mut guard: i32 = 0;
+                while (guard < 8) {
+                    let kp: *SpAnimKeyFrame = (((*cp).frames as i64) + (((*ctrl).curr_frame as i64) * ksz)) as *SpAnimKeyFrame;
+                    let fdur: f32 = (*kp).duration;
+                    if (fdur <= sp_epsilon() || (*ctrl).timer < fdur) { break; }
+                    (*ctrl).timer = (*ctrl).timer - fdur;
+
+                    mut next_f: i32 = (*ctrl).curr_frame + (*ctrl).frame_dir;
+                    if ((*cp).loop_mode == sp_anim_loop_repeat()) {
+                        if (next_f >= (*cp).frame_count) { next_f = 0; }
+                        else if (next_f < 0) { next_f = (*cp).frame_count - 1; }
+                    } else if ((*cp).loop_mode == sp_anim_loop_pingpong()) {
+                        if (next_f >= (*cp).frame_count) {
+                            (*ctrl).frame_dir = -1;
+                            next_f = sp_max_i32(0, (*cp).frame_count - 2);
+                        } else if (next_f < 0) {
+                            (*ctrl).frame_dir = 1;
+                            next_f = sp_min_i32((*cp).frame_count - 1, 1);
+                        }
+                    } else {
+                        if (next_f >= (*cp).frame_count) {
+                            next_f = (*cp).frame_count - 1;
+                            (*ctrl).finished = true;
+                            (*ctrl).timer = 0.0 as f32;
+                            guard = 8;
+                        }
+                    }
+                    if (next_f != (*ctrl).curr_frame) {
+                        (*ctrl).curr_frame = next_f;
+                        let nkp: *SpAnimKeyFrame = (((*cp).frames as i64) + ((next_f as i64) * ksz)) as *SpAnimKeyFrame;
+                        sp_anim_emit_frame_ev(ctrl, (*nkp).event_id);
+                    }
+                    guard = guard + 1;
+                }
+            }
+        }
+
+        // Evaluate state transitions
+        let tsz: i64 = sizeof(SpAnimTransition) as i64;
+        mut i: i32 = 0;
+        while (i < (*ctrl).trans_cap) {
+            let tp: *SpAnimTransition = (((*ctrl).transitions as i64) + ((i as i64) * tsz)) as *SpAnimTransition;
+            if ((*tp).used && ((*tp).from_state == -1 || (*tp).from_state == (*ctrl).curr_state)) {
+                if (sp_anim_eval_trans(ctrl, tp)) {
+                    sp_anim_ctrl_enter_state(ctrl, (*tp).to_state, (*tp).duration);
+                    break;
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_anim_ctrl_current_rect(ctrl: *SpAnimController): SpRecti {
+    unsafe {
+        if ((ctrl as i64) == (0 as i64) || (*ctrl).curr_state < 0) {
+            return SpRecti { x: 0, y: 0, w: 0, h: 0 };
+        }
+        let ssz: i64 = sizeof(SpAnimStateNode) as i64;
+        let csz: i64 = sizeof(SpAnimClipEx) as i64;
+        let ksz: i64 = sizeof(SpAnimKeyFrame) as i64;
+        let st: *SpAnimStateNode = (((*ctrl).states as i64) + (((*ctrl).curr_state as i64) * ssz)) as *SpAnimStateNode;
+        let cp: *SpAnimClipEx = (((*ctrl).clips as i64) + (((*st).clip_id as i64) * csz)) as *SpAnimClipEx;
+        if ((*cp).frame_count <= 0) { return SpRecti { x: 0, y: 0, w: 0, h: 0 }; }
+        let kp: *SpAnimKeyFrame = (((*cp).frames as i64) + (((*ctrl).curr_frame as i64) * ksz)) as *SpAnimKeyFrame;
+        return SpRecti { x: (*kp).rect.x, y: (*kp).rect.y, w: (*kp).rect.w, h: (*kp).rect.h };
+    }
+}
+

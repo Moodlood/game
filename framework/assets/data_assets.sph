@@ -1,0 +1,216 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Data Asset Loaders
+// Parses SpriteSheet (.spsheet), Animation (.spanim), and Shader source assets
+// using zero-leak SpByteBuf slabs.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../gfx/texture_manager.sph";
+import "binary.sph";
+
+struct SpSpriteSheetAsset {
+    valid: bool,
+    texture_id: i32,
+    region_count: i32,
+    region_cap: i32,
+    regions: *SpAtlasRegion,
+}
+
+fn sp_sheet_empty(): SpSpriteSheetAsset {
+    unsafe {
+        return SpSpriteSheetAsset {
+            valid: false, texture_id: -1, region_count: 0, region_cap: 0, regions: 0 as *SpAtlasRegion,
+        };
+    }
+}
+
+fn sp_sheet_create(tex_id: i32, cap: i32): SpSpriteSheetAsset {
+    mut c: i32 = cap;
+    if (c < 16) { c = 16; }
+    let rsz: i64 = sizeof(SpAtlasRegion) as i64;
+    unsafe {
+        let mem: *SpAtlasRegion = sph_alloc((c as i64) * rsz) as *SpAtlasRegion;
+        return SpSpriteSheetAsset {
+            valid: true, texture_id: tex_id, region_count: 0, region_cap: c, regions: mem,
+        };
+    }
+}
+
+fn sp_sheet_destroy(&s: SpSpriteSheetAsset): void {
+    unsafe {
+        if ((s.regions as i64) != (0 as i64)) {
+            sph_free(s.regions as *void);
+            s.regions = 0 as *SpAtlasRegion;
+        }
+    }
+    s.valid = false;
+    s.region_count = 0;
+    s.region_cap = 0;
+}
+
+fn sp_sheet_add_grid(s: *SpSpriteSheetAsset, cols: i32, rows: i32, cell_w: i32, cell_h: i32): i32 {
+    unsafe {
+        if ((s as i64) == (0 as i64) || !(*s).valid || cols <= 0 || rows <= 0) { return 0; }
+        let rsz: i64 = sizeof(SpAtlasRegion) as i64;
+        mut added: i32 = 0;
+        mut r: i32 = 0;
+        while (r < rows) {
+            mut c: i32 = 0;
+            while (c < cols) {
+                if ((*s).region_count < (*s).region_cap) {
+                    let rp: *SpAtlasRegion = (((*s).regions as i64) + (((*s).region_count as i64) * rsz)) as *SpAtlasRegion;
+                    (*rp).texture_id = (*s).texture_id;
+                    (*rp).x = c * cell_w;
+                    (*rp).y = r * cell_h;
+                    (*rp).w = cell_w;
+                    (*rp).h = cell_h;
+                    (*rp).pivot_x = 0.5 as f32;
+                    (*rp).pivot_y = 0.5 as f32;
+                    (*s).region_count = (*s).region_count + 1;
+                    added = added + 1;
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return added;
+    }
+}
+
+fn sp_sheet_get_region(s: *SpSpriteSheetAsset, idx: i32): SpAtlasRegion {
+    unsafe {
+        if ((s as i64) == (0 as i64) || !(*s).valid || idx < 0 || idx >= (*s).region_count) {
+            return sp_atlas_region(-1, 0, 0, 0, 0, 0.5 as f32, 0.5 as f32);
+        }
+        let rsz: i64 = sizeof(SpAtlasRegion) as i64;
+        let rp: *SpAtlasRegion = (((*s).regions as i64) + ((idx as i64) * rsz)) as *SpAtlasRegion;
+        return SpAtlasRegion {
+            texture_id: (*rp).texture_id,
+            x: (*rp).x, y: (*rp).y, w: (*rp).w, h: (*rp).h,
+            pivot_x: (*rp).pivot_x, pivot_y: (*rp).pivot_y,
+        };
+    }
+}
+
+// Animation clip definition asset (.spanim)
+struct SpAnimDefAsset {
+    valid: bool,
+    fps: f32,
+    loop_flag: bool,
+    frame_count: i32,
+    frames: *i32,
+}
+
+fn sp_anim_def_empty(): SpAnimDefAsset {
+    unsafe {
+        return SpAnimDefAsset { valid: false, fps: 10.0 as f32, loop_flag: true, frame_count: 0, frames: 0 as *i32 };
+    }
+}
+
+fn sp_anim_def_destroy(&a: SpAnimDefAsset): void {
+    unsafe {
+        if ((a.frames as i64) != (0 as i64)) {
+            sph_free(a.frames as *void);
+            a.frames = 0 as *i32;
+        }
+    }
+    a.valid = false;
+    a.frame_count = 0;
+}
+
+// Parse simple key=value text format:
+// fps=12
+// loop=1
+// frames=0,1,2,3
+fn sp_anim_def_parse(buf: *SpByteBuf): SpAnimDefAsset {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len <= (0 as i64)) {
+            return sp_anim_def_empty();
+        }
+        let max_f: i32 = 64;
+        let mem: *i32 = sph_alloc((max_f as i64) * (4 as i64)) as *i32;
+        mut fps: f32 = 10.0 as f32;
+        mut loop_f: bool = true;
+        mut fcount: i32 = 0;
+
+        let d: *void = (*buf).data;
+        mut pos: i64 = 0 as i64;
+        while (pos < (*buf).len) {
+            let ls: i64 = pos;
+            while (pos < (*buf).len && sp_byte_get(d, pos) != 10) { pos = pos + (1 as i64); }
+            let le: i64 = pos;
+            if (pos < (*buf).len && sp_byte_get(d, pos) == 10) { pos = pos + (1 as i64); }
+
+            // Find '='
+            mut eq: i64 = ls;
+            while (eq < le && sp_byte_get(d, eq) != 61) { eq = eq + (1 as i64); }
+            if (eq < le) {
+                let k0: i32 = sp_byte_get(d, ls);
+                if (k0 == 102 && (eq - ls) == (3 as i64)) { // "fps"
+                    mut p: i64 = eq + (1 as i64);
+                    mut v: i32 = 0;
+                    while (p < le) {
+                        let ch: i32 = sp_byte_get(d, p);
+                        if (ch >= 48 && ch <= 57) { v = (v * 10) + (ch - 48); }
+                        p = p + (1 as i64);
+                    }
+                    if (v > 0) { fps = v as f32; }
+                } else if (k0 == 108) { // "loop"
+                    let ch: i32 = sp_byte_get(d, eq + (1 as i64));
+                    loop_f = (ch != 48);
+                } else if (k0 == 102 && (eq - ls) == (6 as i64)) { // "frames"
+                    mut p: i64 = eq + (1 as i64);
+                    mut cur: i32 = 0;
+                    mut has_num: bool = false;
+                    while (p <= le) {
+                        mut ch: i32 = 44;
+                        if (p < le) { ch = sp_byte_get(d, p); }
+                        if (ch >= 48 && ch <= 57) {
+                            cur = (cur * 10) + (ch - 48);
+                            has_num = true;
+                        } else if (has_num) {
+                            if (fcount < max_f) {
+                                *(((mem as i64) + ((fcount * 4) as i64)) as *i32) = cur;
+                                fcount = fcount + 1;
+                            }
+                            cur = 0;
+                            has_num = false;
+                        }
+                        p = p + (1 as i64);
+                    }
+                }
+            }
+        }
+
+        if (fcount <= 0) {
+            sph_free(mem as *void);
+            return sp_anim_def_empty();
+        }
+        return SpAnimDefAsset {
+            valid: true, fps: fps, loop_flag: loop_f, frame_count: fcount, frames: mem,
+        };
+    }
+}
+
+// Raw Shader Source Asset
+struct SpShaderSourceAsset {
+    valid: bool,
+    buf: SpByteBuf,
+}
+
+fn sp_shader_source_load(path: string): SpShaderSourceAsset {
+    mut b: SpByteBuf = sp_byte_buf_from_file(path);
+    if (b.len <= (0 as i64)) {
+        sp_byte_buf_destroy(b);
+        return SpShaderSourceAsset { valid: false, buf: sp_byte_buf_empty() };
+    }
+    return SpShaderSourceAsset { valid: true, buf: b };
+}
+
+fn sp_shader_source_destroy(&s: SpShaderSourceAsset): void {
+    sp_byte_buf_destroy(s.buf);
+    s.valid = false;
+}
+

@@ -1,0 +1,132 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Easing Curves & Interpolation
+// ============================================================================
+
+import "scalar.sph";
+
+enum SpEaseKind {
+    Linear = 0,
+    QuadIn = 1,
+    QuadOut = 2,
+    QuadInOut = 3,
+    CubicIn = 4,
+    CubicOut = 5,
+    CubicInOut = 6,
+    SineIn = 7,
+    SineOut = 8,
+    SineInOut = 9,
+    BackIn = 10,
+    BackOut = 11,
+    BounceOut = 12,
+}
+
+fn sp_ease_linear(t: f32): f32 {
+    return sp_clamp01(t);
+}
+
+fn sp_ease_quad_in(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    return x * x;
+}
+
+fn sp_ease_quad_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    let inv: f32 = (1.0 as f32) - x;
+    return (1.0 as f32) - inv * inv;
+}
+
+fn sp_ease_quad_in_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    if (x < (0.5 as f32)) {
+        return (2.0 as f32) * x * x;
+    }
+    let f: f32 = (-2.0 as f32) * x + (2.0 as f32);
+    return (1.0 as f32) - (f * f) * (0.5 as f32);
+}
+
+fn sp_ease_cubic_in(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    return x * x * x;
+}
+
+fn sp_ease_cubic_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    let inv: f32 = (1.0 as f32) - x;
+    return (1.0 as f32) - inv * inv * inv;
+}
+
+fn sp_ease_cubic_in_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    if (x < (0.5 as f32)) {
+        return (4.0 as f32) * x * x * x;
+    }
+    let f: f32 = (-2.0 as f32) * x + (2.0 as f32);
+    return (1.0 as f32) - (f * f * f) * (0.5 as f32);
+}
+
+fn sp_ease_sine_in(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    return (1.0 as f32) - sp_cos(x * sp_half_pi());
+}
+
+fn sp_ease_sine_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    return sp_sin(x * sp_half_pi());
+}
+
+fn sp_ease_sine_in_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    return (-(sp_cos(sp_pi() * x) - (1.0 as f32))) * (0.5 as f32);
+}
+
+fn sp_ease_back_in(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    let c1: f32 = 1.70158 as f32;
+    let c3: f32 = c1 + (1.0 as f32);
+    return c3 * x * x * x - c1 * x * x;
+}
+
+fn sp_ease_back_out(t: f32): f32 {
+    let x: f32 = sp_clamp01(t);
+    let c1: f32 = 1.70158 as f32;
+    let c3: f32 = c1 + (1.0 as f32);
+    let xm1: f32 = x - (1.0 as f32);
+    return (1.0 as f32) + c3 * xm1 * xm1 * xm1 + c1 * xm1 * xm1;
+}
+
+fn sp_ease_bounce_out(t: f32): f32 {
+    mut x: f32 = sp_clamp01(t);
+    let n1: f32 = 7.5625 as f32;
+    let d1: f32 = 2.75 as f32;
+    if (x < ((1.0 as f32) / d1)) {
+        return n1 * x * x;
+    } else if (x < ((2.0 as f32) / d1)) {
+        x = x - ((1.5 as f32) / d1);
+        return n1 * x * x + (0.75 as f32);
+    } else if (x < ((2.5 as f32) / d1)) {
+        x = x - ((2.25 as f32) / d1);
+        return n1 * x * x + (0.9375 as f32);
+    }
+    x = x - ((2.625 as f32) / d1);
+    return n1 * x * x + (0.984375 as f32);
+}
+
+fn sp_ease(kind: SpEaseKind, t: f32): f32 {
+    if (kind == SpEaseKind::Linear)     { return sp_ease_linear(t); }
+    if (kind == SpEaseKind::QuadIn)     { return sp_ease_quad_in(t); }
+    if (kind == SpEaseKind::QuadOut)    { return sp_ease_quad_out(t); }
+    if (kind == SpEaseKind::QuadInOut)  { return sp_ease_quad_in_out(t); }
+    if (kind == SpEaseKind::CubicIn)    { return sp_ease_cubic_in(t); }
+    if (kind == SpEaseKind::CubicOut)   { return sp_ease_cubic_out(t); }
+    if (kind == SpEaseKind::CubicInOut) { return sp_ease_cubic_in_out(t); }
+    if (kind == SpEaseKind::SineIn)     { return sp_ease_sine_in(t); }
+    if (kind == SpEaseKind::SineOut)    { return sp_ease_sine_out(t); }
+    if (kind == SpEaseKind::SineInOut)  { return sp_ease_sine_in_out(t); }
+    if (kind == SpEaseKind::BackIn)     { return sp_ease_back_in(t); }
+    if (kind == SpEaseKind::BackOut)    { return sp_ease_back_out(t); }
+    if (kind == SpEaseKind::BounceOut)  { return sp_ease_bounce_out(t); }
+    return sp_ease_linear(t);
+}
+

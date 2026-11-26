@@ -1,0 +1,260 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - UI Interaction, Focus & Text Input
+// Mouse hit-testing (z-order + clipping), bubbling click/change events,
+// keyboard/gamepad focus navigation, Slider/Scroll/Checkbox/Dropdown/TextInput.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../scene/object.sph";
+import "../scene/events.sph";
+import "ui_theme.sph";
+import "ui_tree.sph";
+
+struct SpUiMouseState {
+    x: f32,
+    y: f32,
+    down: bool,
+    prev_down: bool,
+    wheel_dy: f32,
+    dt: f32,
+}
+
+fn sp_ui_emit_event(ctx: *SpUiContext, ev_id: i32, node_id: SpUiId, val_f: f32): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64) || ((*ctx).event_bus as i64) == (0 as i64)) { return; }
+        mut ev: SpEvent = sp_event_make(ev_id, 0, sp_entity_null(), sp_entity_null());
+        ev.i_arg0 = node_id.index;
+        ev.i_arg1 = node_id.generation;
+        ev.f_arg0 = val_f;
+        sp_event_post_ptr((*ctx).event_bus, ev);
+    }
+}
+
+fn sp_ui_point_in_node(np: *SpUiNode, mx: f32, my: f32): bool {
+    unsafe {
+        let x0: f32 = (*np).calc_x + (*np).tween_ox;
+        let y0: f32 = (*np).calc_y + (*np).tween_oy;
+        return mx >= x0 && mx <= (x0 + (*np).calc_w) && my >= y0 && my <= (y0 + (*np).calc_h);
+    }
+}
+
+fn sp_ui_hit_test(ctx: *SpUiContext, mx: f32, my: f32): SpUiId {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return sp_ui_id_null(); }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        mut best_id: SpUiId = sp_ui_id_null();
+        mut best_z: i32 = -1000000;
+
+        mut i: i32 = 1;
+        while (i < (*ctx).cap) {
+            let np: *SpUiNode = (((*ctx).nodes as i64) + ((i as i64) * nsz)) as *SpUiNode;
+            if ((*np).used && (*np).visible && (*np).enabled && (*np).kind != sp_ui_tooltip()) {
+                if (sp_ui_point_in_node(np, mx, my)) {
+                    if ((*np).z_order >= best_z) {
+                        best_z = (*np).z_order;
+                        best_id = SpUiId { index: (*np).index, generation: (*np).generation };
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return best_id;
+    }
+}
+
+fn sp_ui_process_mouse(ctx: *SpUiContext, ms: *SpUiMouseState): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64) || (ms as i64) == (0 as i64)) { return; }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+
+        // Clear transient hover/handled flags
+        mut i: i32 = 0;
+        while (i < (*ctx).cap) {
+            let np: *SpUiNode = (((*ctx).nodes as i64) + ((i as i64) * nsz)) as *SpUiNode;
+            (*np).hovered = false;
+            (*np).handled_click = false;
+            i = i + 1;
+        }
+
+        let hit: SpUiId = sp_ui_hit_test(ctx, (*ms).x, (*ms).y);
+        let prev_hov = SpUiId { index: (*ctx).hovered_idx, generation: (*ctx).hovered_gen };
+        if (sp_ui_id_eq(hit, prev_hov) && hit.index > 0) {
+            (*ctx).hover_time = (*ctx).hover_time + (*ms).dt;
+        } else {
+            (*ctx).hover_time = 0.0 as f32;
+        }
+        (*ctx).hovered_idx = hit.index;
+        (*ctx).hovered_gen = hit.generation;
+
+        let hnode: *SpUiNode = sp_ui_get_node(ctx, hit);
+        if ((hnode as i64) != (0 as i64)) {
+            (*hnode).hovered = true;
+            if ((*ms).wheel_dy != (0.0 as f32)) {
+                // Bubble scroll wheel to nearest ScrollContainer ancestor
+                mut cur_idx: i32 = (*hnode).index;
+                mut guard: i32 = 0;
+                while (cur_idx > 0 && guard < 16) {
+                    let cp: *SpUiNode = (((*ctx).nodes as i64) + (((cur_idx - 1) as i64) * nsz)) as *SpUiNode;
+                    if ((*cp).kind == sp_ui_scroll()) {
+                        let max_sc: f32 = sp_max_f32(0.0 as f32, (*cp).content_h - (*cp).calc_h);
+                        (*cp).scroll_y = sp_clamp_f32((*cp).scroll_y - (*ms).wheel_dy * (24.0 as f32), 0.0 as f32, max_sc);
+                        break;
+                    }
+                    cur_idx = (*cp).parent;
+                    guard = guard + 1;
+                }
+            }
+        }
+
+        // Mouse press start
+        if ((*ms).down && !(*ms).prev_down) {
+            (*ctx).pressed_idx = hit.index;
+            (*ctx).pressed_gen = hit.generation;
+            if ((hnode as i64) != (0 as i64)) {
+                (*hnode).pressed = true;
+                if ((*hnode).focusable) {
+                    let old_fid = SpUiId { index: (*ctx).focused_idx, generation: (*ctx).focused_gen };
+                    let old_f: *SpUiNode = sp_ui_get_node(ctx, old_fid);
+                    if ((old_f as i64) != (0 as i64)) { (*old_f).focused = false; }
+                    (*ctx).focused_idx = hit.index;
+                    (*ctx).focused_gen = hit.generation;
+                    (*hnode).focused = true;
+                }
+            }
+        }
+
+        // Slider continuous drag
+        if ((*ms).down && (*ctx).pressed_idx > 0) {
+            let pid = SpUiId { index: (*ctx).pressed_idx, generation: (*ctx).pressed_gen };
+            let pnode: *SpUiNode = sp_ui_get_node(ctx, pid);
+            if ((pnode as i64) != (0 as i64) && (*pnode).kind == sp_ui_slider() && (*pnode).calc_w > (1.0 as f32)) {
+                let t: f32 = sp_clamp01(((*ms).x - (*pnode).calc_x) / (*pnode).calc_w);
+                let new_v: f32 = sp_lerp((*pnode).min_val, (*pnode).max_val, t);
+                if (!sp_approx_eq(new_v, (*pnode).value, 0.0001 as f32)) {
+                    (*pnode).value = new_v;
+                    sp_ui_emit_event(ctx, sp_ev_ui_change(), pid, new_v);
+                }
+            }
+        }
+
+        // Mouse release -> click & bubbling
+        if (!(*ms).down && (*ms).prev_down) {
+            let pid = SpUiId { index: (*ctx).pressed_idx, generation: (*ctx).pressed_gen };
+            let pnode: *SpUiNode = sp_ui_get_node(ctx, pid);
+            if ((pnode as i64) != (0 as i64)) {
+                (*pnode).pressed = false;
+                if (sp_ui_id_eq(pid, hit)) {
+                    if ((*pnode).kind == sp_ui_checkbox()) {
+                        (*pnode).checked = !(*pnode).checked;
+                        mut cv: f32 = 0.0 as f32;
+                        if ((*pnode).checked) { cv = 1.0 as f32; }
+                        sp_ui_emit_event(ctx, sp_ev_ui_change(), hit, cv);
+                    } else if ((*pnode).kind == sp_ui_dropdown()) {
+                        (*pnode).expanded = !(*pnode).expanded;
+                        if (!(*pnode).expanded && (*pnode).option_count > 0) {
+                            (*pnode).selected_idx = ((*pnode).selected_idx + 1) % (*pnode).option_count;
+                            sp_ui_emit_event(ctx, sp_ev_ui_change(), hit, (*pnode).selected_idx as f32);
+                        }
+                    }
+                    // Bubble click event up parent chain
+                    mut cur_idx: i32 = (*pnode).index;
+                    mut guard: i32 = 0;
+                    while (cur_idx > 0 && guard < 16) {
+                        let cp: *SpUiNode = (((*ctx).nodes as i64) + (((cur_idx - 1) as i64) * nsz)) as *SpUiNode;
+                        (*cp).handled_click = true;
+                        sp_ui_emit_event(ctx, sp_ev_ui_click(), SpUiId { index: (*cp).index, generation: (*cp).generation }, 1.0 as f32);
+                        if ((*cp).kind == sp_ui_button() || (*cp).kind == sp_ui_checkbox()) { break; }
+                        cur_idx = (*cp).parent;
+                        guard = guard + 1;
+                    }
+                }
+            }
+            (*ctx).pressed_idx = 0;
+            (*ctx).pressed_gen = 0;
+        }
+    }
+}
+
+fn sp_ui_focus_next(ctx: *SpUiContext, dir: i32): SpUiId {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return sp_ui_id_null(); }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        let old_fid = SpUiId { index: (*ctx).focused_idx, generation: (*ctx).focused_gen };
+        let old_f: *SpUiNode = sp_ui_get_node(ctx, old_fid);
+        if ((old_f as i64) != (0 as i64)) { (*old_f).focused = false; }
+
+        mut start: i32 = 1;
+        if ((*ctx).focused_idx > 0) { start = (*ctx).focused_idx; }
+        mut step: i32 = 1;
+        if (dir < 0) { step = -1; }
+
+        mut tried: i32 = 0;
+        mut idx: i32 = start;
+        while (tried < (*ctx).cap) {
+            idx = idx + step;
+            if (idx >= (*ctx).cap) { idx = 1; }
+            if (idx < 1) { idx = (*ctx).cap - 1; }
+            let np: *SpUiNode = (((*ctx).nodes as i64) + ((idx as i64) * nsz)) as *SpUiNode;
+            if ((*np).used && (*np).visible && (*np).enabled && (*np).focusable) {
+                (*np).focused = true;
+                (*ctx).focused_idx = (*np).index;
+                (*ctx).focused_gen = (*np).generation;
+                return SpUiId { index: (*np).index, generation: (*np).generation };
+            }
+            tried = tried + 1;
+        }
+        return sp_ui_id_null();
+    }
+}
+
+// TextInput editing helpers
+fn sp_ui_text_insert_char(ctx: *SpUiContext, id: SpUiId, ascii_ch: i32): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64) || (*np).kind != sp_ui_textinput()) { return; }
+        if ((*np).text_len >= 126 || ascii_ch < 32 || ascii_ch > 126) { return; }
+        mut pos: i32 = sp_clamp_i32((*np).cursor_pos, 0, (*np).text_len);
+        mut i: i32 = (*np).text_len;
+        while (i > pos) {
+            sp_byte_set((*np).text_buf, i as i64, sp_byte_get((*np).text_buf, (i - 1) as i64));
+            i = i - 1;
+        }
+        sp_byte_set((*np).text_buf, pos as i64, ascii_ch);
+        (*np).text_len = (*np).text_len + 1;
+        (*np).cursor_pos = pos + 1;
+        (*np).sel_start = (*np).cursor_pos;
+        (*np).sel_end = (*np).cursor_pos;
+        sp_byte_set((*np).text_buf, (*np).text_len as i64, 0);
+    }
+}
+
+fn sp_ui_text_backspace(ctx: *SpUiContext, id: SpUiId): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64) || (*np).kind != sp_ui_textinput()) { return; }
+        if ((*np).cursor_pos <= 0 || (*np).text_len <= 0) { return; }
+        let pos: i32 = (*np).cursor_pos;
+        mut i: i32 = pos - 1;
+        while (i < (*np).text_len - 1) {
+            sp_byte_set((*np).text_buf, i as i64, sp_byte_get((*np).text_buf, (i + 1) as i64));
+            i = i + 1;
+        }
+        (*np).text_len = (*np).text_len - 1;
+        (*np).cursor_pos = pos - 1;
+        sp_byte_set((*np).text_buf, (*np).text_len as i64, 0);
+    }
+}
+
+fn sp_ui_text_select_all(ctx: *SpUiContext, id: SpUiId): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64)) { return; }
+        (*np).sel_start = 0;
+        (*np).sel_end = (*np).text_len;
+        (*np).cursor_pos = (*np).text_len;
+    }
+}
+

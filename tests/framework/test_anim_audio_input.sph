@@ -1,0 +1,194 @@
+<?php
+
+// ============================================================================
+// Phase 6 Test: Animation, Audio & Input Framework (v0.4.1)
+// Tests: SpAnimController (Loop/PingPong, transitions, crossfade, events),
+// SpSkeleton2D FK, SpAudioMixer (SPSC ring, pan, pitch, buses, fade, 2D),
+// SpGamepadState & SpInputSystem (bindings, remapping, .spinput profile,
+// SP_EV_INPUT_ACTION), zero heap leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+class Phase6EvRec implements SpEventListener {
+    anim_evs: i32;
+    input_evs: i32;
+    fn on_event(ev: SpEvent): bool {
+        if (ev.type_id == sp_ev_anim_event()) { this.anim_evs = this.anim_evs + 1; }
+        else if (ev.type_id == sp_ev_input_action()) { this.input_evs = this.input_evs + 1; }
+        return false;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    mut rec = new Phase6EvRec();
+    rec.anim_evs = 0;
+    rec.input_evs = 0;
+    mut bus: SpEventBus = sp_event_bus_create(64, 32);
+    sp_event_subscribe(bus, sp_ev_anim_event(), rec);
+    sp_event_subscribe(bus, sp_ev_input_action(), rec);
+
+    // ------------------------------------------------------------------------
+    // 1. SpAnimController & SpSkeleton2D
+    // ------------------------------------------------------------------------
+    mut ctrl: SpAnimController = sp_anim_ctrl_create(4, 4, 4);
+    sp_anim_ctrl_set_event_bus(&ctrl, &bus, sp_entity_null());
+    sp_anim_ctrl_add_clip(&ctrl, 0, sp_anim_loop_pingpong(), 1);
+    sp_anim_ctrl_add_frame(&ctrl, 0, SpRecti { x: 0, y: 0, w: 16, h: 16 }, 0.1 as f32);
+    sp_anim_ctrl_add_frame(&ctrl, 0, SpRecti { x: 16, y: 0, w: 16, h: 16 }, 0.1 as f32);
+    sp_anim_ctrl_add_frame(&ctrl, 0, SpRecti { x: 32, y: 0, w: 16, h: 16 }, 0.1 as f32);
+    sp_anim_ctrl_set_frame_event(&ctrl, 0, 1, 77);
+
+    sp_anim_ctrl_add_clip(&ctrl, 1, sp_anim_loop_repeat(), 1);
+    sp_anim_ctrl_add_frame(&ctrl, 1, SpRecti { x: 0, y: 16, w: 16, h: 16 }, 0.1 as f32);
+    sp_anim_ctrl_add_frame(&ctrl, 1, SpRecti { x: 16, y: 16, w: 16, h: 16 }, 0.1 as f32);
+
+    sp_anim_ctrl_add_state(&ctrl, 0, 0, 1.0 as f32);
+    sp_anim_ctrl_add_state(&ctrl, 1, 1, 1.0 as f32);
+    mut tr = SpAnimTransition {
+        used: true, from_state: 0, to_state: 1, param_idx: 0,
+        op: sp_anim_op_true(), val_i: 0, val_f: 0.0 as f32,
+        has_exit_time: false, duration: 0.2 as f32,
+    };
+    sp_anim_ctrl_add_transition(&ctrl, &tr);
+
+    sp_anim_ctrl_update(&ctrl, 0.11 as f32); // advances to frame 1 -> emits event 77
+    sp_event_dispatch_queued(bus);
+    assert_true(ctrl.curr_frame == 1 && rec.anim_evs == 1, "FAIL: anim frame event", fails);
+
+    sp_anim_ctrl_set_bool(&ctrl, 0, true);
+    sp_anim_ctrl_update(&ctrl, 0.05 as f32); // transitions to state 1 with 0.2s crossfade
+    assert_true(ctrl.curr_state == 1 && ctrl.crossfade_weight < (1.0 as f32), "FAIL: anim transition/crossfade", fails);
+    sp_anim_ctrl_update(&ctrl, 0.25 as f32);
+    assert_true(sp_approx_eq(ctrl.crossfade_weight, 1.0 as f32, 0.001 as f32), "FAIL: anim crossfade finish", fails);
+    sp_anim_ctrl_destroy(ctrl);
+
+    mut sk: SpSkeleton2D = sp_skeleton_create(4);
+    let b0: i32 = sp_skeleton_add_bone(&sk, -1, 0.0 as f32, 0.0 as f32, 0.0 as f32, 10.0 as f32);
+    let b1: i32 = sp_skeleton_add_bone(&sk, b0, 10.0 as f32, 0.0 as f32, 0.0 as f32, 10.0 as f32);
+    sp_skeleton_solve_fk(&sk, 5.0 as f32, 5.0 as f32, 0.0 as f32);
+    unsafe {
+        let bp1: *SpBone2D = ((sk.bones as i64) + ((b1 as i64) * (sizeof(SpBone2D) as i64))) as *SpBone2D;
+        assert_true(sp_approx_eq((*bp1).world_x, 15.0 as f32, 0.01 as f32), "FAIL: skeleton2d FK", fails);
+    }
+    sp_skeleton_destroy(sk);
+
+    // ------------------------------------------------------------------------
+    // 2. SpAudioMixer (SPSC ring, pan, pitch, fade, 2D, PCM render)
+    // ------------------------------------------------------------------------
+    mut wav_buf: SpByteBuf = sp_byte_buf_create(128 as i64);
+    // Minimal 16-bit mono WAV with 16 constant +16384 samples
+    sp_byte_buf_append_u8(&wav_buf, 82); sp_byte_buf_append_u8(&wav_buf, 73);
+    sp_byte_buf_append_u8(&wav_buf, 70); sp_byte_buf_append_u8(&wav_buf, 70);
+    let sz_hdr: i32 = 36 + 32;
+    sp_byte_buf_append_u8(&wav_buf, sz_hdr & 255); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 0); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 87); sp_byte_buf_append_u8(&wav_buf, 65);
+    sp_byte_buf_append_u8(&wav_buf, 86); sp_byte_buf_append_u8(&wav_buf, 69);
+    sp_byte_buf_append_u8(&wav_buf, 102); sp_byte_buf_append_u8(&wav_buf, 109);
+    sp_byte_buf_append_u8(&wav_buf, 116); sp_byte_buf_append_u8(&wav_buf, 32);
+    sp_byte_buf_append_u8(&wav_buf, 16); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 0); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 1); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 1); sp_byte_buf_append_u8(&wav_buf, 0);
+    // 44100 Hz
+    sp_byte_buf_append_u8(&wav_buf, 68); sp_byte_buf_append_u8(&wav_buf, 172);
+    sp_byte_buf_append_u8(&wav_buf, 0); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 136); sp_byte_buf_append_u8(&wav_buf, 88);
+    sp_byte_buf_append_u8(&wav_buf, 1); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 2); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 16); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 100); sp_byte_buf_append_u8(&wav_buf, 97);
+    sp_byte_buf_append_u8(&wav_buf, 116); sp_byte_buf_append_u8(&wav_buf, 97);
+    sp_byte_buf_append_u8(&wav_buf, 32); sp_byte_buf_append_u8(&wav_buf, 0);
+    sp_byte_buf_append_u8(&wav_buf, 0); sp_byte_buf_append_u8(&wav_buf, 0);
+    mut si: i32 = 0;
+    while (si < 16) {
+        sp_byte_buf_append_u8(&wav_buf, 0);
+        sp_byte_buf_append_u8(&wav_buf, 64); // 0x4000 = +16384
+        si = si + 1;
+    }
+    mut clip_aud: SpDecodedAudio = sp_decode_wav(&wav_buf);
+    sp_byte_buf_destroy(wav_buf);
+
+    mut mixer: SpAudioMixer = sp_audio_mixer_create(44100, 16);
+    sp_audio_set_bus_volume(&mixer, sp_audio_bus_sfx(), 0.5 as f32);
+    // Hard right pan (+1.0) -> left channel ~0, right channel > 0
+    let v0: i32 = sp_audio_play(&mixer, &clip_aud, sp_audio_bus_sfx(), 1.0 as f32, 1.0 as f32, 1.0 as f32, false);
+    assert_true(v0 >= 0, "FAIL: sp_audio_play failed", fails);
+
+    unsafe {
+        let out_pcm: *void = sph_alloc(16 as i64); // 4 stereo frames
+        sp_audio_mixer_render_frames(&mixer, out_pcm, 4);
+        let l0: f32 = sp_audio_read_pcm16(out_pcm, 0, 2, 0);
+        let r0: f32 = sp_audio_read_pcm16(out_pcm, 0, 2, 1);
+        assert_true(sp_abs_f32(l0) < (0.01 as f32) && r0 > (0.1 as f32), "FAIL: audio pan/bus mix", fails);
+        sph_free(out_pcm);
+    }
+    sp_audio_stop_voice(&mixer, v0);
+    sp_audio_drain_cmds(&mixer);
+    sp_audio_mixer_destroy(mixer);
+    sp_decoded_audio_free(clip_aud);
+
+    // ------------------------------------------------------------------------
+    // 3. SpGamepadState & SpInputSystem
+    // ------------------------------------------------------------------------
+    assert_true(sp_approx_eq(sp_gamepad_apply_deadzone(32767, 0.15 as f32), 0.0 as f32, 0.01 as f32), "FAIL: gamepad deadzone center", fails);
+    assert_true(sp_gamepad_apply_deadzone(65535, 0.15 as f32) > (0.95 as f32), "FAIL: gamepad axis max", fails);
+
+    mut inp: SpInputSystem = sp_input_sys_create(16, 32);
+    sp_input_set_event_bus(&inp, &bus);
+    sp_input_bind_key(&inp, 0, sp_key_space(), 1.0 as f32);
+    sp_input_bind_gamepad_btn(&inp, 0, 0, 0);
+    sp_input_bind_gamepad_axis(&inp, 1, 0, 0);
+
+    assert_true(sp_input_rebind_key(&inp, 0, sp_key_space(), sp_key_w()), "FAIL: rebind_key", fails);
+
+    // Simulate gamepad 0 connected with button 0 down & lx = 0.75
+    unsafe {
+        (*inp.pads).connected = true;
+        (*inp.pads).buttons = 1;
+        (*inp.pads).lx = 0.75 as f32;
+    }
+    sp_input_eval(&inp);
+    sp_event_dispatch_queued(bus);
+    assert_true(sp_input_just_pressed(&inp, 0) && sp_input_is_down(&inp, 0), "FAIL: input action just_pressed", fails);
+    assert_true(sp_approx_eq(sp_input_axis_value(&inp, 1), 0.75 as f32, 0.01 as f32), "FAIL: input gamepad axis", fails);
+    assert_true(rec.input_evs >= 1, "FAIL: SP_EV_INPUT_ACTION missing", fails);
+
+    let prof_path: string = "bin/tests/tmp_test.spinput";
+    assert_true(sp_input_save_profile(&inp, prof_path), "FAIL: save input profile", fails);
+    sp_input_sys_destroy(inp);
+
+    mut inp2: SpInputSystem = sp_input_sys_create(16, 32);
+    assert_true(sp_input_load_profile(&inp2, prof_path), "FAIL: load input profile", fails);
+    sp_input_sys_destroy(inp2);
+    sph_file_delete(prof_path);
+
+    sp_event_bus_destroy(bus);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_anim_audio_input!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_anim_audio_input (state machine, skeleton2d, WinMM mixer, gamepad/input, zero leaks)");
+    return 0;
+}
+

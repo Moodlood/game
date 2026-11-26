@@ -1,0 +1,173 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Null-Byte-Safe Binary Buffer & Stream Reader
+// Uses UCRT fopen("rb")/fread/fseek/ftell + 4-byte padded sph_alloc slabs
+// so binary files (BMP/TGA/PNG/WAV) load with zero null-byte truncation.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+
+struct SpByteBuf {
+    data: *void,
+    len: i64,
+    cap: i64,
+}
+
+struct SpByteReader {
+    data: *void,
+    len: i64,
+    pos: i64,
+}
+
+fn sp_byte_buf_empty(): SpByteBuf {
+    unsafe {
+        return SpByteBuf { data: 0 as *void, len: 0 as i64, cap: 0 as i64 };
+    }
+}
+
+fn sp_byte_buf_create(cap: i64): SpByteBuf {
+    mut c: i64 = cap;
+    if (c < (16 as i64)) { c = 16 as i64; }
+    // Align capacity to 4-byte boundary so sp_byte_get/set never reads past slab
+    let aligned_c: i64 = (c + (3 as i64)) & ~(3 as i64);
+    unsafe {
+        let mem: *void = sph_alloc(aligned_c);
+        memset(mem, 0, aligned_c);
+        return SpByteBuf { data: mem, len: 0 as i64, cap: aligned_c };
+    }
+}
+
+fn sp_byte_buf_destroy(&buf: SpByteBuf): void {
+    unsafe {
+        if ((buf.data as i64) != (0 as i64)) {
+            sph_free(buf.data);
+            buf.data = 0 as *void;
+        }
+    }
+    buf.len = 0 as i64;
+    buf.cap = 0 as i64;
+}
+
+fn sp_byte_buf_from_file(path: string): SpByteBuf {
+    unsafe {
+        let fp: *void = fopen(path, "rb");
+        if ((fp as i64) == (0 as i64)) {
+            return sp_byte_buf_empty();
+        }
+        fseek(fp, 0 as i64, 2); // SEEK_END
+        let sz: i64 = ftell(fp);
+        fseek(fp, 0 as i64, 0); // SEEK_SET
+        if (sz <= (0 as i64)) {
+            fclose(fp);
+            return sp_byte_buf_empty();
+        }
+        mut buf: SpByteBuf = sp_byte_buf_create(sz);
+        let read_n: i64 = fread(buf.data, 1 as i64, sz, fp);
+        fclose(fp);
+        if (read_n <= (0 as i64)) {
+            sp_byte_buf_destroy(buf);
+            return sp_byte_buf_empty();
+        }
+        buf.len = read_n;
+        return buf;
+    }
+}
+
+fn sp_byte_buf_write_file(buf: *SpByteBuf, path: string): bool {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || ((*buf).data as i64) == (0 as i64)) {
+            return false;
+        }
+        let fp: *void = fopen(path, "wb");
+        if ((fp as i64) == (0 as i64)) { return false; }
+        let wn: i64 = fwrite((*buf).data, 1 as i64, (*buf).len, fp);
+        fclose(fp);
+        return wn == (*buf).len;
+    }
+}
+
+fn sp_byte_buf_append_u8(buf: *SpByteBuf, val: i32): void {
+    unsafe {
+        if ((buf as i64) == (0 as i64)) { return; }
+        if ((*buf).len + (1 as i64) > (*buf).cap) {
+            mut ncap: i64 = (*buf).cap * (2 as i64);
+            if (ncap < (64 as i64)) { ncap = 64 as i64; }
+            ncap = (ncap + (3 as i64)) & ~(3 as i64);
+            let nmem: *void = sph_alloc(ncap);
+            memset(nmem, 0, ncap);
+            if (((*buf).data as i64) != (0 as i64) && (*buf).len > (0 as i64)) {
+                memcpy(nmem, (*buf).data, (*buf).len);
+                sph_free((*buf).data);
+            }
+            (*buf).data = nmem;
+            (*buf).cap = ncap;
+        }
+        sp_byte_set((*buf).data, (*buf).len, val & 255);
+        (*buf).len = (*buf).len + (1 as i64);
+    }
+}
+
+fn sp_byte_reader_make(buf: *SpByteBuf): SpByteReader {
+    unsafe {
+        if ((buf as i64) == (0 as i64)) {
+            return SpByteReader { data: 0 as *void, len: 0 as i64, pos: 0 as i64 };
+        }
+        return SpByteReader { data: (*buf).data, len: (*buf).len, pos: 0 as i64 };
+    }
+}
+
+fn sp_br_remaining(r: *SpByteReader): i64 {
+    unsafe {
+        if ((r as i64) == (0 as i64)) { return 0 as i64; }
+        let rem: i64 = (*r).len - (*r).pos;
+        if (rem < (0 as i64)) { return 0 as i64; }
+        return rem;
+    }
+}
+
+fn sp_br_u8(r: *SpByteReader): i32 {
+    unsafe {
+        if ((*r).pos >= (*r).len) { return 0; }
+        let v: i32 = sp_byte_get((*r).data, (*r).pos);
+        (*r).pos = (*r).pos + (1 as i64);
+        return v;
+    }
+}
+
+fn sp_br_u16_le(r: *SpByteReader): i32 {
+    let b0: i32 = sp_br_u8(r);
+    let b1: i32 = sp_br_u8(r);
+    return b0 | (b1 << 8);
+}
+
+fn sp_br_u16_be(r: *SpByteReader): i32 {
+    let b0: i32 = sp_br_u8(r);
+    let b1: i32 = sp_br_u8(r);
+    return (b0 << 8) | b1;
+}
+
+fn sp_br_i32_le(r: *SpByteReader): i32 {
+    let b0: i32 = sp_br_u8(r);
+    let b1: i32 = sp_br_u8(r);
+    let b2: i32 = sp_br_u8(r);
+    let b3: i32 = sp_br_u8(r);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn sp_br_u32_be(r: *SpByteReader): i64 {
+    let b0: i64 = sp_br_u8(r) as i64;
+    let b1: i64 = sp_br_u8(r) as i64;
+    let b2: i64 = sp_br_u8(r) as i64;
+    let b3: i64 = sp_br_u8(r) as i64;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+fn sp_br_skip(r: *SpByteReader, count: i64): void {
+    unsafe {
+        (*r).pos = (*r).pos + count;
+        if ((*r).pos > (*r).len) { (*r).pos = (*r).len; }
+        if ((*r).pos < (0 as i64)) { (*r).pos = 0 as i64; }
+    }
+}
+

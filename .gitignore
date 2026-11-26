@@ -4,6 +4,7 @@
 *.res
 *.obj
 *.exe
+*.log
 !bin/game.exe
 
 # Ignore 76MB compiler archive (keep runtime libraries)

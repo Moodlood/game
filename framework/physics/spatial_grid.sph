@@ -1,0 +1,101 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Spatial Hash Grid Broadphase
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "aabb.sph";
+
+struct SpSpatialGrid {
+    cell_size: i32,
+    cols: i32,
+    rows: i32,
+    total_cells: i32,
+    counts_buf: *i32,
+    entries_buf: *i32,
+    max_per_cell: i32,
+}
+
+fn sp_spatial_grid_create(world_w: i32, world_h: i32, cell_size: i32, max_per_cell: i32): SpSpatialGrid {
+    mut cs: i32 = cell_size;
+    if (cs < 8) { cs = 8; }
+    mut mpc: i32 = max_per_cell;
+    if (mpc < 4) { mpc = 4; }
+    let cols: i32 = (world_w + cs - 1) / cs;
+    let rows: i32 = (world_h + cs - 1) / cs;
+    let total: i32 = cols * rows;
+
+    unsafe {
+        let counts: *i32 = sph_alloc((total * 4) as i64) as *i32;
+        let entries: *i32 = sph_alloc((total * mpc * 4) as i64) as *i32;
+        let grid = SpSpatialGrid {
+            cell_size: cs,
+            cols: cols,
+            rows: rows,
+            total_cells: total,
+            counts_buf: counts,
+            entries_buf: entries,
+            max_per_cell: mpc,
+        };
+        sp_spatial_grid_clear(grid);
+        return grid;
+    }
+}
+
+fn sp_spatial_grid_destroy(&grid: SpSpatialGrid): void {
+    unsafe {
+        if ((grid.counts_buf as i64) != (0 as i64)) {
+            sph_free(grid.counts_buf as *void);
+            grid.counts_buf = 0 as *i32;
+        }
+        if ((grid.entries_buf as i64) != (0 as i64)) {
+            sph_free(grid.entries_buf as *void);
+            grid.entries_buf = 0 as *i32;
+        }
+    }
+    grid.total_cells = 0;
+}
+
+fn sp_spatial_grid_clear(grid: SpSpatialGrid): void {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < grid.total_cells) {
+            let ptr: *i32 = ((grid.counts_buf as i64) + ((i * 4) as i64)) as *i32;
+            *ptr = 0;
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_spatial_grid_insert(grid: SpSpatialGrid, entity_id: i32, box: SpAABB): void {
+    let min_c: i32 = (box.min_x as i32) / grid.cell_size;
+    let max_c: i32 = (box.max_x as i32) / grid.cell_size;
+    let min_r: i32 = (box.min_y as i32) / grid.cell_size;
+    let max_r: i32 = (box.max_y as i32) / grid.cell_size;
+
+    mut r: i32 = min_r;
+    while (r <= max_r) {
+        if (r >= 0 && r < grid.rows) {
+            mut c: i32 = min_c;
+            while (c <= max_c) {
+                if (c >= 0 && c < grid.cols) {
+                    let cell_idx: i32 = r * grid.cols + c;
+                    unsafe {
+                        let count_ptr: *i32 = ((grid.counts_buf as i64) + ((cell_idx * 4) as i64)) as *i32;
+                        let count: i32 = *count_ptr;
+                        if (count < grid.max_per_cell) {
+                            let entry_offset: i32 = (cell_idx * grid.max_per_cell + count) * 4;
+                            let entry_ptr: *i32 = ((grid.entries_buf as i64) + (entry_offset as i64)) as *i32;
+                            *entry_ptr = entity_id;
+                            *count_ptr = count + 1;
+                        }
+                    }
+                }
+                c = c + 1;
+            }
+        }
+        r = r + 1;
+    }
+}
+

@@ -1,0 +1,162 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Command History (Undo & Redo) (v0.6.0)
+// Fixed-capacity command ring/stack supporting Ctrl+Z Undo and Ctrl+Y Redo
+// for Transform edits, Tilemap cell edits, and Property edits.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+import "../framework/scene/ecs.sph";
+import "../framework/gameplay/tilemap.sph";
+
+fn sp_cmd_none(): i32      { return 0; }
+fn sp_cmd_transform(): i32 { return 1; }
+fn sp_cmd_tile(): i32      { return 2; }
+
+struct SpStudioCmd {
+    kind: i32,
+    ent_idx: i32,
+    ent_gen: i32,
+    old_x: f32, old_y: f32, old_rot: f32, old_sx: f32, old_sy: f32,
+    new_x: f32, new_y: f32, new_rot: f32, new_sx: f32, new_sy: f32,
+    layer: i32, col: i32, row: i32, old_tile: i32, new_tile: i32,
+}
+
+struct SpStudioCmdStack {
+    cap: i32,
+    count: i32,   // total valid commands
+    cursor: i32,  // next index to write / undo pointer (0..count)
+    cmds: *SpStudioCmd,
+}
+
+fn sp_cmd_stack_create(capacity: i32): *SpStudioCmdStack {
+    mut c: i32 = capacity;
+    if (c < 16) { c = 64; }
+    unsafe {
+        let s: *SpStudioCmdStack = sph_alloc(sizeof(SpStudioCmdStack) as i64) as *SpStudioCmdStack;
+        memset(s as *void, 0, sizeof(SpStudioCmdStack) as i64);
+        (*s).cap = c;
+        (*s).count = 0;
+        (*s).cursor = 0;
+        let mem: *SpStudioCmd = sph_alloc((c as i64) * (sizeof(SpStudioCmd) as i64)) as *SpStudioCmd;
+        memset(mem as *void, 0, (c as i64) * (sizeof(SpStudioCmd) as i64));
+        (*s).cmds = mem;
+        return s;
+    }
+}
+
+fn sp_cmd_stack_destroy(s: *SpStudioCmdStack): void {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return; }
+        if (((*s).cmds as i64) != (0 as i64)) {
+            sph_free((*s).cmds as *void);
+            (*s).cmds = 0 as *SpStudioCmd;
+        }
+        sph_free(s as *void);
+    }
+}
+
+fn sp_cmd_push_transform(s: *SpStudioCmdStack, id: SpEntityId, ox: f32, oy: f32, orot: f32, osx: f32, osy: f32, nx: f32, ny: f32, nrot: f32, nsx: f32, nsy: f32): void {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return; }
+        if ((*s).cursor >= (*s).cap) {
+            // Shift left by 1
+            let sz: i64 = sizeof(SpStudioCmd) as i64;
+            mut i: i32 = 1;
+            while (i < (*s).cap) {
+                let dst: *void = (((*s).cmds as i64) + (((i - 1) as i64) * sz)) as *void;
+                let src: *void = (((*s).cmds as i64) + ((i as i64) * sz)) as *void;
+                memcpy(dst, src, sz);
+                i = i + 1;
+            }
+            (*s).cursor = (*s).cap - 1;
+        }
+        let cp: *SpStudioCmd = (((*s).cmds as i64) + (((*s).cursor as i64) * (sizeof(SpStudioCmd) as i64))) as *SpStudioCmd;
+        memset(cp as *void, 0, sizeof(SpStudioCmd) as i64);
+        (*cp).kind = sp_cmd_transform();
+        (*cp).ent_idx = id.index;
+        (*cp).ent_gen = id.generation;
+        (*cp).old_x = ox; (*cp).old_y = oy; (*cp).old_rot = orot; (*cp).old_sx = osx; (*cp).old_sy = osy;
+        (*cp).new_x = nx; (*cp).new_y = ny; (*cp).new_rot = nrot; (*cp).new_sx = nsx; (*cp).new_sy = nsy;
+        (*s).cursor = (*s).cursor + 1;
+        (*s).count = (*s).cursor;
+    }
+}
+
+fn sp_cmd_push_tile(s: *SpStudioCmdStack, layer: i32, col: i32, row: i32, old_tile: i32, new_tile: i32): void {
+    unsafe {
+        if ((s as i64) == (0 as i64)) { return; }
+        if ((*s).cursor >= (*s).cap) {
+            let sz: i64 = sizeof(SpStudioCmd) as i64;
+            mut i: i32 = 1;
+            while (i < (*s).cap) {
+                let dst: *void = (((*s).cmds as i64) + (((i - 1) as i64) * sz)) as *void;
+                let src: *void = (((*s).cmds as i64) + ((i as i64) * sz)) as *void;
+                memcpy(dst, src, sz);
+                i = i + 1;
+            }
+            (*s).cursor = (*s).cap - 1;
+        }
+        let cp: *SpStudioCmd = (((*s).cmds as i64) + (((*s).cursor as i64) * (sizeof(SpStudioCmd) as i64))) as *SpStudioCmd;
+        memset(cp as *void, 0, sizeof(SpStudioCmd) as i64);
+        (*cp).kind = sp_cmd_tile();
+        (*cp).layer = layer;
+        (*cp).col = col;
+        (*cp).row = row;
+        (*cp).old_tile = old_tile;
+        (*cp).new_tile = new_tile;
+        (*s).cursor = (*s).cursor + 1;
+        (*s).count = (*s).cursor;
+    }
+}
+
+fn sp_cmd_undo(s: *SpStudioCmdStack, ecs: *SpEcsWorld, tm: *SpTilemap): bool {
+    unsafe {
+        if ((s as i64) == (0 as i64) || (*s).cursor <= 0) { return false; }
+        (*s).cursor = (*s).cursor - 1;
+        let cp: *SpStudioCmd = (((*s).cmds as i64) + (((*s).cursor as i64) * (sizeof(SpStudioCmd) as i64))) as *SpStudioCmd;
+        if ((*cp).kind == sp_cmd_transform() && (ecs as i64) != (0 as i64)) {
+            let id = SpEntityId { index: (*cp).ent_idx, generation: (*cp).ent_gen };
+            let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+            if ((tp as i64) != (0 as i64)) {
+                (*tp).local_x = (*cp).old_x;
+                (*tp).local_y = (*cp).old_y;
+                (*tp).local_rot = (*cp).old_rot;
+                (*tp).local_sx = (*cp).old_sx;
+                (*tp).local_sy = (*cp).old_sy;
+                (*tp).dirty = true;
+            }
+            return true;
+        } else if ((*cp).kind == sp_cmd_tile() && (tm as i64) != (0 as i64)) {
+            sp_tilemap_set(tm, (*cp).layer, (*cp).col, (*cp).row, (*cp).old_tile);
+            return true;
+        }
+        return false;
+    }
+}
+
+fn sp_cmd_redo(s: *SpStudioCmdStack, ecs: *SpEcsWorld, tm: *SpTilemap): bool {
+    unsafe {
+        if ((s as i64) == (0 as i64) || (*s).cursor >= (*s).count) { return false; }
+        let cp: *SpStudioCmd = (((*s).cmds as i64) + (((*s).cursor as i64) * (sizeof(SpStudioCmd) as i64))) as *SpStudioCmd;
+        (*s).cursor = (*s).cursor + 1;
+        if ((*cp).kind == sp_cmd_transform() && (ecs as i64) != (0 as i64)) {
+            let id = SpEntityId { index: (*cp).ent_idx, generation: (*cp).ent_gen };
+            let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+            if ((tp as i64) != (0 as i64)) {
+                (*tp).local_x = (*cp).new_x;
+                (*tp).local_y = (*cp).new_y;
+                (*tp).local_rot = (*cp).new_rot;
+                (*tp).local_sx = (*cp).new_sx;
+                (*tp).local_sy = (*cp).new_sy;
+                (*tp).dirty = true;
+            }
+            return true;
+        } else if ((*cp).kind == sp_cmd_tile() && (tm as i64) != (0 as i64)) {
+            sp_tilemap_set(tm, (*cp).layer, (*cp).col, (*cp).row, (*cp).new_tile);
+            return true;
+        }
+        return false;
+    }
+}

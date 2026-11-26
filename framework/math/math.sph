@@ -1,0 +1,14 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Math Module Umbrella
+// ============================================================================
+
+import "scalar.sph";
+import "vec.sph";
+import "geom.sph";
+import "transform.sph";
+import "color.sph";
+import "easing.sph";
+import "simd.sph";
+

@@ -1,0 +1,278 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - AI Primitives
+// Reusable FSM, Behavior Tree (Sequence/Selector/Inverter/Leaf), Utility
+// Scorer, Steering Behaviors (Seek/Flee/Arrive/Wander/Avoid), and Perception.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+
+// ----------------------------------------------------------------------------
+// 1. Reusable Finite State Machine
+// ----------------------------------------------------------------------------
+
+struct SpAiFsm {
+    state: i32,
+    prev_state: i32,
+    state_time: f32,
+}
+
+fn sp_ai_fsm_create(initial_state: i32): SpAiFsm {
+    return SpAiFsm { state: initial_state, prev_state: initial_state, state_time: 0.0 as f32 };
+}
+
+fn sp_ai_fsm_set(&fsm: SpAiFsm, next_state: i32): void {
+    if (fsm.state != next_state) {
+        fsm.prev_state = fsm.state;
+        fsm.state = next_state;
+        fsm.state_time = 0.0 as f32;
+    }
+}
+
+fn sp_ai_fsm_tick(&fsm: SpAiFsm, dt: f32): void {
+    fsm.state_time = fsm.state_time + dt;
+}
+
+// ----------------------------------------------------------------------------
+// 2. Behavior Tree (Array-based AST + SpBtLeafEval interface)
+// ----------------------------------------------------------------------------
+
+fn sp_bt_failure(): i32 { return 0; }
+fn sp_bt_success(): i32 { return 1; }
+fn sp_bt_running(): i32 { return 2; }
+
+fn sp_bt_node_sequence(): i32 { return 0; }
+fn sp_bt_node_selector(): i32 { return 1; }
+fn sp_bt_node_inverter(): i32 { return 2; }
+fn sp_bt_node_leaf(): i32     { return 3; }
+
+interface SpBtLeafEval {
+    fn eval_leaf(leaf_id: i32, ctx: *void): i32;
+}
+
+struct SpBtNode {
+    kind: i32,
+    leaf_id: i32,
+    first_child: i32, // -1 if none
+    next_sibling: i32, // -1 if none
+}
+
+struct SpBehaviorTree {
+    cap: i32,
+    count: i32,
+    nodes: *SpBtNode,
+}
+
+fn sp_bt_create(capacity: i32): SpBehaviorTree {
+    mut c: i32 = capacity; if (c < 16) { c = 32; }
+    let nsz: i64 = sizeof(SpBtNode) as i64;
+    unsafe {
+        let mem: *SpBtNode = sph_alloc((c as i64) * nsz) as *SpBtNode;
+        mut i: i32 = 0;
+        while (i < c) {
+            let np: *SpBtNode = ((mem as i64) + ((i as i64) * nsz)) as *SpBtNode;
+            (*np).kind = sp_bt_node_leaf();
+            (*np).leaf_id = 0;
+            (*np).first_child = -1;
+            (*np).next_sibling = -1;
+            i = i + 1;
+        }
+        return SpBehaviorTree { cap: c, count: 0, nodes: mem };
+    }
+}
+
+fn sp_bt_destroy(&bt: SpBehaviorTree): void {
+    unsafe {
+        if ((bt.nodes as i64) != (0 as i64)) {
+            sph_free(bt.nodes as *void);
+            bt.nodes = 0 as *SpBtNode;
+        }
+    }
+    bt.count = 0;
+}
+
+fn sp_bt_add_node(bt: *SpBehaviorTree, kind: i32, leaf_id: i32): i32 {
+    unsafe {
+        if ((*bt).count >= (*bt).cap) { return -1; }
+        let idx: i32 = (*bt).count;
+        let np: *SpBtNode = (((*bt).nodes as i64) + ((idx as i64) * (sizeof(SpBtNode) as i64))) as *SpBtNode;
+        (*np).kind = kind;
+        (*np).leaf_id = leaf_id;
+        (*np).first_child = -1;
+        (*np).next_sibling = -1;
+        (*bt).count = idx + 1;
+        return idx;
+    }
+}
+
+fn sp_bt_add_child(bt: *SpBehaviorTree, parent_idx: i32, child_idx: i32): void {
+    unsafe {
+        if (parent_idx < 0 || parent_idx >= (*bt).count || child_idx < 0 || child_idx >= (*bt).count) { return; }
+        let nsz: i64 = sizeof(SpBtNode) as i64;
+        let pp: *SpBtNode = (((*bt).nodes as i64) + ((parent_idx as i64) * nsz)) as *SpBtNode;
+        if ((*pp).first_child < 0) {
+            (*pp).first_child = child_idx;
+        } else {
+            mut cur: i32 = (*pp).first_child;
+            mut guard: i32 = 0;
+            while (guard < (*bt).count) {
+                let cp: *SpBtNode = (((*bt).nodes as i64) + ((cur as i64) * nsz)) as *SpBtNode;
+                if ((*cp).next_sibling < 0) {
+                    (*cp).next_sibling = child_idx;
+                    break;
+                }
+                cur = (*cp).next_sibling;
+                guard = guard + 1;
+            }
+        }
+    }
+}
+
+fn sp_bt_tick_node(bt: *SpBehaviorTree, idx_and_depth: i32, ev: SpBtLeafEval): i32 {
+    let idx: i32 = idx_and_depth & 65535;
+    let depth: i32 = idx_and_depth >> 16;
+    if (idx < 0 || idx_and_depth < 0 || depth > 16) { return sp_bt_failure(); }
+    unsafe {
+        if (idx >= (*bt).count) { return sp_bt_failure(); }
+        let nsz: i64 = sizeof(SpBtNode) as i64;
+        let np: *SpBtNode = (((*bt).nodes as i64) + ((idx as i64) * nsz)) as *SpBtNode;
+        let k: i32 = (*np).kind;
+        if (k == sp_bt_node_leaf()) {
+            return ev.eval_leaf((*np).leaf_id, 0 as *void);
+        }
+        let next_d: i32 = (depth + 1) << 16;
+        if (k == sp_bt_node_inverter()) {
+            if ((*np).first_child < 0) { return sp_bt_failure(); }
+            let r: i32 = sp_bt_tick_node(bt, next_d | (*np).first_child, ev);
+            if (r == sp_bt_success()) { return sp_bt_failure(); }
+            if (r == sp_bt_failure()) { return sp_bt_success(); }
+            return r;
+        }
+        if (k == sp_bt_node_sequence()) {
+            mut cur: i32 = (*np).first_child;
+            while (cur >= 0) {
+                let r: i32 = sp_bt_tick_node(bt, next_d | cur, ev);
+                if (r != sp_bt_success()) { return r; }
+                let cp: *SpBtNode = (((*bt).nodes as i64) + ((cur as i64) * nsz)) as *SpBtNode;
+                cur = (*cp).next_sibling;
+            }
+            return sp_bt_success();
+        }
+        if (k == sp_bt_node_selector()) {
+            mut cur: i32 = (*np).first_child;
+            while (cur >= 0) {
+                let r: i32 = sp_bt_tick_node(bt, next_d | cur, ev);
+                if (r != sp_bt_failure()) { return r; }
+                let cp: *SpBtNode = (((*bt).nodes as i64) + ((cur as i64) * nsz)) as *SpBtNode;
+                cur = (*cp).next_sibling;
+            }
+            return sp_bt_failure();
+        }
+        return sp_bt_failure();
+    }
+}
+
+fn sp_bt_tick(bt: *SpBehaviorTree, root_idx: i32, ev: SpBtLeafEval): i32 {
+    if (root_idx < 0) { return sp_bt_failure(); }
+    return sp_bt_tick_node(bt, root_idx, ev);
+}
+
+// ----------------------------------------------------------------------------
+// 3. Utility AI Scorer
+// ----------------------------------------------------------------------------
+
+fn sp_ai_utility_best(scores: *f32, count: i32): i32 {
+    unsafe {
+        if ((scores as i64) == (0 as i64) || count <= 0) { return -1; }
+        mut best_i: i32 = 0;
+        mut best_s: f32 = *scores;
+        mut i: i32 = 1;
+        while (i < count) {
+            let s: f32 = *(((scores as i64) + ((i * 4) as i64)) as *f32);
+            if (s > best_s) { best_s = s; best_i = i; }
+            i = i + 1;
+        }
+        return best_i;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Steering Behaviors & Perception
+// ----------------------------------------------------------------------------
+
+fn sp_steer_seek(pos: SpVec2, target: SpVec2, max_speed: f32): SpVec2 {
+    let dx: f32 = target.x - pos.x;
+    let dy: f32 = target.y - pos.y;
+    let len_sq: f32 = dx * dx + dy * dy;
+    if (len_sq <= (0.000001 as f32)) { return sp_vec2_zero(); }
+    let inv: f32 = max_speed / sp_sqrt(len_sq);
+    return SpVec2 { x: dx * inv, y: dy * inv };
+}
+
+fn sp_steer_seek_ptr(pos: *SpVec2, target: *SpVec2, max_speed: f32, out: *SpVec2): void {
+    unsafe {
+        let dx: f32 = (*target).x - (*pos).x;
+        let dy: f32 = (*target).y - (*pos).y;
+        let len_sq: f32 = dx * dx + dy * dy;
+        if (len_sq <= (0.000001 as f32)) {
+            (*out).x = 0.0 as f32;
+            (*out).y = 0.0 as f32;
+            return;
+        }
+        let inv: f32 = max_speed / sp_sqrt(len_sq);
+        (*out).x = dx * inv;
+        (*out).y = dy * inv;
+    }
+}
+
+fn sp_steer_force_ptr(desired: *SpVec2, vel: *SpVec2, out: *SpVec2): void {
+    unsafe {
+        (*out).x = (*desired).x - (*vel).x;
+        (*out).y = (*desired).y - (*vel).y;
+    }
+}
+
+fn sp_steer_flee(pos: SpVec2, threat: SpVec2, max_speed: f32): SpVec2 {
+    let diff: SpVec2 = sp_vec2_sub(pos, threat);
+    let dir: SpVec2 = sp_vec2_normalize(diff);
+    return sp_vec2_scale(dir, max_speed);
+}
+
+fn sp_steer_arrive(pos: SpVec2, target: SpVec2, max_speed: f32, slow_radius: f32): SpVec2 {
+    let to_t: SpVec2 = sp_vec2_sub(target, pos);
+    let dist: f32 = sp_vec2_len(to_t);
+    if (dist <= sp_epsilon()) { return sp_vec2_zero(); }
+    mut spd: f32 = max_speed;
+    if (slow_radius > sp_epsilon() && dist < slow_radius) {
+        spd = max_speed * (dist / slow_radius);
+    }
+    return sp_vec2_scale(to_t, spd / dist);
+}
+
+fn sp_steer_force(desired: SpVec2, vel: SpVec2): SpVec2 {
+    return sp_vec2_sub(desired, vel);
+}
+
+fn sp_steer_wander(vel: SpVec2, wander_angle: f32, circle_dist: f32, circle_rad: f32): SpVec2 {
+    let dir: SpVec2 = sp_vec2_normalize(vel);
+    let center: SpVec2 = sp_vec2_scale(dir, circle_dist);
+    let disp = SpVec2 { x: sp_cos(wander_angle) * circle_rad, y: sp_sin(wander_angle) * circle_rad };
+    return sp_vec2_add(center, disp);
+}
+
+fn sp_steer_avoid(pos: SpVec2, obstacle: SpVec2, avoid_radius: f32, max_force: f32): SpVec2 {
+    let diff: SpVec2 = sp_vec2_sub(pos, obstacle);
+    let d: f32 = sp_vec2_len(diff);
+    if (d <= sp_epsilon() || d >= avoid_radius) { return sp_vec2_zero(); }
+    let strength: f32 = ((avoid_radius - d) / avoid_radius) * max_force;
+    return sp_vec2_scale(diff, strength / d);
+}
+
+fn sp_ai_in_radius(ax: f32, ay: f32, bx: f32, by: f32, radius: f32): bool {
+    let dx: f32 = bx - ax;
+    let dy: f32 = by - ay;
+    return (dx * dx + dy * dy) <= (radius * radius);
+}

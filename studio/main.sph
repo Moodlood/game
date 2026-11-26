@@ -1,0 +1,70 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Executable Entry Point (studio.exe) (v0.6.0)
+// ============================================================================
+
+import "../framework/platform/window.sph";
+import "../framework/platform/time.sph";
+import "../framework/platform/input_raw.sph";
+import "../framework/gfx/canvas_backend.sph";
+import "studio_app.sph";
+
+fn main(): i32 {
+    let w: i32 = 1280;
+    let h: i32 = 720;
+    mut win: SpWindow = sp_window_create("SantientPHP Game Studio v1.0.0", w, h, false);
+    if (!sp_window_is_valid(win)) { return 1; }
+
+    mut cvs: SpCanvas = sp_canvas_create(win.hwnd, w, h);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(32);
+    mut backend = new SpCanvasBackend();
+    backend.state = sp_canvas_state_create(&cvs, &tmgr, w, h);
+
+    let app: *SpStudioApp = sp_studio_app_create(w as f32, h as f32);
+    mut ecs: SpEcsWorld = sp_ecs_create(64);
+    mut pw: SpPhysicsWorld = sp_phys_world_create(0.0 as f32, 0.0 as f32, 64);
+    mut nav: SpNavGrid = sp_nav_grid_create(16, 12, 32.0 as f32);
+
+    mut clk: SpClock = sp_clock_create();
+    mut inp: SpRawInput = sp_raw_input_create();
+    mut prev_down: bool = false;
+
+    while (sp_window_pump(win)) {
+        let dt: f32 = sp_clock_tick(clk, 0.1 as f32);
+        sp_raw_input_poll(inp, win, cvs.handle);
+
+        let cur_down: bool = sp_raw_is_down(inp, sp_key_lbutton());
+        mut ms = SpUiMouseState {
+            x: inp.mouse_x as f32,
+            y: inp.mouse_y as f32,
+            down: cur_down,
+            prev_down: prev_down,
+            wheel_dy: 0.0 as f32,
+            dt: dt,
+        };
+        unsafe {
+            sp_ui_process_mouse((*app).ui, &ms);
+            sp_ui_update_tweens((*app).ui, dt);
+        }
+        sp_studio_app_handle_input(app);
+        sp_studio_app_update(app, dt);
+        prev_down = cur_down;
+
+        backend.begin_frame(-14802904);
+        sp_studio_app_render(app, backend, &pw, &nav);
+        backend.end_frame();
+
+        sp_sleep_ms(16);
+    }
+
+    sp_nav_grid_destroy(nav);
+    sp_phys_world_destroy(pw);
+    sp_ecs_destroy(ecs);
+    sp_studio_app_destroy(app);
+    sp_canvas_state_destroy(backend.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_window_close(win);
+    return 0;
+}

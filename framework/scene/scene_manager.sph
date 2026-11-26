@@ -1,0 +1,362 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Scene Management, Overlay Stack & Transitions
+// Supports named scenes, deferred switching, additive stack, persistent objects,
+// and eased screen transition overlays.
+// Passes *SpSceneEnv to keep SpScene vtable calls within <=2 register args.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../core/error.sph";
+import "../core/engine.sph";
+import "../math/easing.sph";
+import "../math/color.sph";
+import "../gfx/canvas.sph";
+import "object.sph";
+import "ecs.sph";
+import "transform_system.sph";
+import "events.sph";
+
+struct SpSceneEnv {
+    engine: *SpEngineContext,
+    world: *SpEcsWorld,
+    bus: *SpEventBus,
+}
+
+interface SpScene {
+    fn on_load(env: *SpSceneEnv): Result<bool, SpError>;
+    fn on_enter(env: *SpSceneEnv): void;
+    fn on_exit(env: *SpSceneEnv): void;
+    fn on_update(env: *SpSceneEnv, dt: f32): void;
+    fn on_render(env: *SpSceneEnv): void;
+    fn on_unload(env: *SpSceneEnv): void;
+}
+
+struct SpSceneMeta {
+    used: bool,
+    loaded: bool,
+    name: string,
+}
+
+struct SpSceneManager {
+    max_scenes: i32,
+    scene_count: i32,
+    meta: *SpSceneMeta,
+    scenes: *void,      // *SpScene (16 bytes per slot)
+
+    stack: *i32,
+    stack_count: i32,
+    stack_cap: i32,
+
+    deferred_slot: i32,
+    deferred_duration: f32,
+
+    trans_active: bool,
+    trans_phase: i32,     // 0=idle, 1=fade_out, 2=fade_in
+    trans_timer: f32,
+    trans_duration: f32,
+    trans_alpha: f32,
+    trans_target_slot: i32,
+}
+
+fn sp_scene_str_eq(a: string, b: string): bool {
+    let la: i64 = sph_string_len(a);
+    let lb: i64 = sph_string_len(b);
+    if (la != lb) { return false; }
+    mut i: i64 = 0 as i64;
+    while (i < la) {
+        if (sph_string_char_at(a, i) != sph_string_char_at(b, i)) {
+            return false;
+        }
+        i = i + (1 as i64);
+    }
+    return true;
+}
+
+fn sp_scene_mgr_create(max_scenes: i32): SpSceneManager {
+    mut cap: i32 = max_scenes;
+    if (cap < 8) { cap = 8; }
+    let meta_sz: i64 = sizeof(SpSceneMeta) as i64;
+    let stack_cap: i32 = 8;
+
+    unsafe {
+        let meta_mem: *SpSceneMeta = sph_alloc((cap as i64) * meta_sz) as *SpSceneMeta;
+        let scene_mem: *void = sph_alloc((cap as i64) * (16 as i64));
+        let stack_mem: *i32 = sph_alloc((stack_cap as i64) * (4 as i64)) as *i32;
+
+        mut i: i32 = 0;
+        while (i < cap) {
+            let mp: *SpSceneMeta = ((meta_mem as i64) + ((i as i64) * meta_sz)) as *SpSceneMeta;
+            (*mp).used = false;
+            (*mp).loaded = false;
+            (*mp).name = "";
+            i = i + 1;
+        }
+        i = 0;
+        while (i < stack_cap) {
+            *(((stack_mem as i64) + ((i as i64) * (4 as i64))) as *i32) = -1;
+            i = i + 1;
+        }
+
+        return SpSceneManager {
+            max_scenes: cap,
+            scene_count: 0,
+            meta: meta_mem,
+            scenes: scene_mem,
+            stack: stack_mem,
+            stack_count: 0,
+            stack_cap: stack_cap,
+            deferred_slot: -1,
+            deferred_duration: 0.0 as f32,
+            trans_active: false,
+            trans_phase: 0,
+            trans_timer: 0.0 as f32,
+            trans_duration: 0.0 as f32,
+            trans_alpha: 0.0 as f32,
+            trans_target_slot: -1,
+        };
+    }
+}
+
+fn sp_scene_unload_slot(&mgr: SpSceneManager, slot: i32, env: *SpSceneEnv): void {
+    if (slot < 0 || slot >= mgr.scene_count) { return; }
+    let meta_sz: i64 = sizeof(SpSceneMeta) as i64;
+    unsafe {
+        let mp: *SpSceneMeta = ((mgr.meta as i64) + ((slot as i64) * meta_sz)) as *SpSceneMeta;
+        if ((*mp).used && (*mp).loaded) {
+            let sp: *SpScene = ((mgr.scenes as i64) + ((slot as i64) * (16 as i64))) as *SpScene;
+            let sc: SpScene = *sp;
+            sc.on_exit(env);
+            sc.on_unload(env);
+            (*mp).loaded = false;
+        }
+    }
+}
+
+fn sp_scene_mgr_destroy(&mgr: SpSceneManager, env: *SpSceneEnv): void {
+    mut i: i32 = mgr.stack_count - 1;
+    unsafe {
+        while (i >= 0) {
+            let slot: i32 = *(((mgr.stack as i64) + ((i as i64) * (4 as i64))) as *i32);
+            sp_scene_unload_slot(mgr, slot, env);
+            i = i - 1;
+        }
+        if ((mgr.meta as i64) != (0 as i64)) { sph_free(mgr.meta as *void); mgr.meta = 0 as *SpSceneMeta; }
+        if ((mgr.scenes as i64) != (0 as i64)) { sph_free(mgr.scenes); mgr.scenes = 0 as *void; }
+        if ((mgr.stack as i64) != (0 as i64)) { sph_free(mgr.stack as *void); mgr.stack = 0 as *i32; }
+    }
+    mgr.stack_count = 0;
+    mgr.scene_count = 0;
+}
+
+fn sp_scene_find_slot(mgr: SpSceneManager, name: string): i32 {
+    let meta_sz: i64 = sizeof(SpSceneMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < mgr.scene_count) {
+            let mp: *SpSceneMeta = ((mgr.meta as i64) + ((i as i64) * meta_sz)) as *SpSceneMeta;
+            if ((*mp).used && sp_scene_str_eq((*mp).name, name)) {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+fn sp_scene_register(&mgr: SpSceneManager, name: string, scene: SpScene): i32 {
+    if (mgr.scene_count >= mgr.max_scenes) { return -1; }
+    let existing: i32 = sp_scene_find_slot(mgr, name);
+    if (existing >= 0) { return existing; }
+
+    let slot: i32 = mgr.scene_count;
+    mgr.scene_count = mgr.scene_count + 1;
+    let meta_sz: i64 = sizeof(SpSceneMeta) as i64;
+    unsafe {
+        let mp: *SpSceneMeta = ((mgr.meta as i64) + ((slot as i64) * meta_sz)) as *SpSceneMeta;
+        (*mp).used = true;
+        (*mp).loaded = false;
+        (*mp).name = name;
+        let sp: *SpScene = ((mgr.scenes as i64) + ((slot as i64) * (16 as i64))) as *SpScene;
+        *sp = scene;
+    }
+    return slot;
+}
+
+fn sp_scene_activate_slot(&mgr: SpSceneManager, slot: i32, env: *SpSceneEnv): bool {
+    if (slot < 0 || slot >= mgr.scene_count) { return false; }
+    let meta_sz: i64 = sizeof(SpSceneMeta) as i64;
+    unsafe {
+        let mp: *SpSceneMeta = ((mgr.meta as i64) + ((slot as i64) * meta_sz)) as *SpSceneMeta;
+        let sp: *SpScene = ((mgr.scenes as i64) + ((slot as i64) * (16 as i64))) as *SpScene;
+        let sc: SpScene = *sp;
+        if (!(*mp).loaded) {
+            let load_res = sc.on_load(env);
+            let failed: bool = load_res.is_err();
+            load_res.destroy();
+            if (failed) { return false; }
+            (*mp).loaded = true;
+        }
+        sc.on_enter(env);
+        return true;
+    }
+}
+
+fn sp_scene_commit_switch(&mgr: SpSceneManager, next_slot: i32, env: *SpSceneEnv): bool {
+    if (next_slot < 0 || next_slot >= mgr.scene_count) { return false; }
+
+    mut prev_slot: i32 = -1;
+    unsafe {
+        if (mgr.stack_count > 0) {
+            prev_slot = *(((mgr.stack as i64) + (0 as i64)) as *i32);
+        }
+        mut i: i32 = mgr.stack_count - 1;
+        while (i >= 0) {
+            let s: i32 = *(((mgr.stack as i64) + ((i as i64) * (4 as i64))) as *i32);
+            sp_scene_unload_slot(mgr, s, env);
+            i = i - 1;
+        }
+        mgr.stack_count = 0;
+
+        sp_ecs_clear_non_persistent(*((*env).world));
+
+        *((mgr.stack as i64) as *i32) = next_slot;
+        mgr.stack_count = 1;
+
+        let ok: bool = sp_scene_activate_slot(mgr, next_slot, env);
+
+        mut ev: SpEvent = sp_event_make(sp_ev_scene_change(), 10, sp_entity_null(), sp_entity_null());
+        ev.i_arg0 = prev_slot;
+        ev.i_arg1 = next_slot;
+        sp_event_post_ptr((*env).bus, ev);
+
+        return ok;
+    }
+}
+
+fn sp_scene_request_switch(&mgr: SpSceneManager, name: string, transition_secs: f32): bool {
+    let slot: i32 = sp_scene_find_slot(mgr, name);
+    if (slot < 0) { return false; }
+    mgr.deferred_slot = slot;
+    mgr.deferred_duration = transition_secs;
+    return true;
+}
+
+fn sp_scene_push(&mgr: SpSceneManager, name: string, env: *SpSceneEnv): bool {
+    if (mgr.stack_count >= mgr.stack_cap) { return false; }
+    let slot: i32 = sp_scene_find_slot(mgr, name);
+    if (slot < 0) { return false; }
+    unsafe {
+        *(((mgr.stack as i64) + ((mgr.stack_count as i64) * (4 as i64))) as *i32) = slot;
+        mgr.stack_count = mgr.stack_count + 1;
+    }
+    return sp_scene_activate_slot(mgr, slot, env);
+}
+
+fn sp_scene_pop(&mgr: SpSceneManager, env: *SpSceneEnv): bool {
+    if (mgr.stack_count <= 1) { return false; }
+    let top_idx: i32 = mgr.stack_count - 1;
+    unsafe {
+        let slot: i32 = *(((mgr.stack as i64) + ((top_idx as i64) * (4 as i64))) as *i32);
+        sp_scene_unload_slot(mgr, slot, env);
+        *(((mgr.stack as i64) + ((top_idx as i64) * (4 as i64))) as *i32) = -1;
+        mgr.stack_count = top_idx;
+    }
+    return true;
+}
+
+fn sp_scene_active_slot(&mgr: SpSceneManager): i32 {
+    if (mgr.stack_count <= 0) { return -1; }
+    unsafe {
+        return *(((mgr.stack as i64) + (((mgr.stack_count - 1) as i64) * (4 as i64))) as *i32);
+    }
+}
+
+fn sp_scene_step_transition(&mgr: SpSceneManager, env: *SpSceneEnv, dt: f32): void {
+    if (!mgr.trans_active) { return; }
+    mut half: f32 = mgr.trans_duration * (0.5 as f32);
+    if (half < (0.01 as f32)) { half = 0.01 as f32; }
+    mgr.trans_timer = mgr.trans_timer + dt;
+    let raw_t: f32 = mgr.trans_timer / half;
+
+    if (mgr.trans_phase == 1) {
+        mgr.trans_alpha = sp_ease_quad_in(raw_t);
+        if (raw_t >= (1.0 as f32)) {
+            let target: i32 = mgr.trans_target_slot;
+            sp_scene_commit_switch(mgr, target, env);
+            mgr.trans_phase = 2;
+            mgr.trans_timer = 0.0 as f32;
+            mgr.trans_alpha = 1.0 as f32;
+        }
+    } else if (mgr.trans_phase == 2) {
+        mgr.trans_alpha = (1.0 as f32) - sp_ease_quad_out(raw_t);
+        if (raw_t >= (1.0 as f32)) {
+            mgr.trans_active = false;
+            mgr.trans_phase = 0;
+            mgr.trans_alpha = 0.0 as f32;
+            mgr.trans_target_slot = -1;
+        }
+    }
+}
+
+fn sp_scene_update(&mgr: SpSceneManager, env: *SpSceneEnv, dt: f32): void {
+    if (mgr.deferred_slot >= 0) {
+        let req_slot: i32 = mgr.deferred_slot;
+        let req_dur: f32 = mgr.deferred_duration;
+        mgr.deferred_slot = -1;
+        mgr.deferred_duration = 0.0 as f32;
+
+        if (req_dur <= (0.0 as f32) || mgr.stack_count == 0) {
+            sp_scene_commit_switch(mgr, req_slot, env);
+        } else {
+            mgr.trans_active = true;
+            mgr.trans_phase = 1;
+            mgr.trans_timer = 0.0 as f32;
+            mgr.trans_duration = req_dur;
+            mgr.trans_alpha = 0.0 as f32;
+            mgr.trans_target_slot = req_slot;
+        }
+    }
+
+    sp_scene_step_transition(mgr, env, dt);
+
+    let top: i32 = sp_scene_active_slot(mgr);
+    if (top >= 0) {
+        unsafe {
+            let sp: *SpScene = ((mgr.scenes as i64) + ((top as i64) * (16 as i64))) as *SpScene;
+            let sc: SpScene = *sp;
+            sc.on_update(env, dt);
+        }
+    }
+
+    unsafe {
+        sp_xform_sync_hierarchy(*((*env).world));
+        sp_ecs_flush_destroyed(*((*env).world));
+        sp_event_dispatch_queued_ptr((*env).bus);
+    }
+}
+
+fn sp_scene_render(&mgr: SpSceneManager, env: *SpSceneEnv): void {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < mgr.stack_count) {
+            let slot: i32 = *(((mgr.stack as i64) + ((i as i64) * (4 as i64))) as *i32);
+            if (slot >= 0) {
+                let sp: *SpScene = ((mgr.scenes as i64) + ((slot as i64) * (16 as i64))) as *SpScene;
+                let sc: SpScene = *sp;
+                sc.on_render(env);
+            }
+            i = i + 1;
+        }
+
+        let ctx: *SpEngineContext = (*env).engine;
+        if (mgr.trans_active && (ctx as i64) != (0 as i64) && (*ctx).canvas.is_valid) {
+            let alpha_u8: i32 = sp_clamp_i32((mgr.trans_alpha * (255.0 as f32)) as i32, 0, 255);
+            if (alpha_u8 > 0) {
+                let overlay_col: i32 = sp_color_to_u32(sp_color(0, 0, 0, alpha_u8));
+                sp_canvas_fill_rect((*ctx).canvas, 0, 0, (*ctx).canvas.width, (*ctx).canvas.height, overlay_col);
+            }
+        }
+    }
+}

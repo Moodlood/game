@@ -1,0 +1,263 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Versioned Save & Persistence System
+// Deterministic binary save slots (v1 -> v2 migration hooks), integer/float
+// key-value entries, and atomic write-to-temp + MoveFileExA rename.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+import "../assets/binary.sph";
+
+fn sp_save_current_version(): i32 { return 2; }
+
+struct SpSaveEntry {
+    used: bool,
+    key_hash: i64,
+    kind: i32, // 1=i32, 2=f32
+    i_val: i32,
+    f_val: f32,
+}
+
+struct SpSaveDoc {
+    version: i32,
+    migrated_from: i32,
+    cap: i32,
+    count: i32,
+    entries: *SpSaveEntry,
+}
+
+fn sp_save_hash_key(k: string): i64 {
+    let n: i64 = sph_string_len(k);
+    mut h: i64 = 1469598103934665603 as i64;
+    mut i: i64 = 0 as i64;
+    while (i < n) {
+        let ch: i64 = sph_string_char_at(k, i) as i64;
+        h = (h ^ ch) * (1099511628211 as i64);
+        i = i + (1 as i64);
+    }
+    return h;
+}
+
+fn sp_save_doc_create(capacity: i32): SpSaveDoc {
+    mut c: i32 = capacity; if (c < 32) { c = 64; }
+    let esz: i64 = sizeof(SpSaveEntry) as i64;
+    unsafe {
+        let mem: *SpSaveEntry = sph_alloc((c as i64) * esz) as *SpSaveEntry;
+        memset(mem as *void, 0, (c as i64) * esz);
+        return SpSaveDoc {
+            version: sp_save_current_version(),
+            migrated_from: sp_save_current_version(),
+            cap: c,
+            count: 0,
+            entries: mem,
+        };
+    }
+}
+
+fn sp_save_doc_destroy(&doc: SpSaveDoc): void {
+    unsafe {
+        if ((doc.entries as i64) != (0 as i64)) {
+            sph_free(doc.entries as *void);
+            doc.entries = 0 as *SpSaveEntry;
+        }
+    }
+    doc.count = 0;
+}
+
+fn sp_save_set_i32(doc: *SpSaveDoc, key: string, val: i32): void {
+    unsafe {
+        let kh: i64 = sp_save_hash_key(key);
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut free_idx: i32 = -1;
+        mut i: i32 = 0;
+        while (i < (*doc).cap) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            if ((*ep).used && (*ep).key_hash == kh) {
+                (*ep).kind = 1; (*ep).i_val = val;
+                return;
+            }
+            if (!(*ep).used && free_idx < 0) { free_idx = i; }
+            i = i + 1;
+        }
+        if (free_idx >= 0) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((free_idx as i64) * esz)) as *SpSaveEntry;
+            (*ep).used = true; (*ep).key_hash = kh; (*ep).kind = 1; (*ep).i_val = val; (*ep).f_val = 0.0 as f32;
+            (*doc).count = (*doc).count + 1;
+        }
+    }
+}
+
+fn sp_save_set_f32(doc: *SpSaveDoc, key: string, val: f32): void {
+    unsafe {
+        let kh: i64 = sp_save_hash_key(key);
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut free_idx: i32 = -1;
+        mut i: i32 = 0;
+        while (i < (*doc).cap) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            if ((*ep).used && (*ep).key_hash == kh) {
+                (*ep).kind = 2; (*ep).f_val = val;
+                return;
+            }
+            if (!(*ep).used && free_idx < 0) { free_idx = i; }
+            i = i + 1;
+        }
+        if (free_idx >= 0) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((free_idx as i64) * esz)) as *SpSaveEntry;
+            (*ep).used = true; (*ep).key_hash = kh; (*ep).kind = 2; (*ep).i_val = 0; (*ep).f_val = val;
+            (*doc).count = (*doc).count + 1;
+        }
+    }
+}
+
+fn sp_save_get_i32(doc: *SpSaveDoc, key: string, def_val: i32): i32 {
+    unsafe {
+        let kh: i64 = sp_save_hash_key(key);
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut i: i32 = 0;
+        while (i < (*doc).cap) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            if ((*ep).used && (*ep).key_hash == kh && (*ep).kind == 1) {
+                return (*ep).i_val;
+            }
+            i = i + 1;
+        }
+        return def_val;
+    }
+}
+
+fn sp_save_get_f32(doc: *SpSaveDoc, key: string, def_val: f32): f32 {
+    unsafe {
+        let kh: i64 = sp_save_hash_key(key);
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut i: i32 = 0;
+        while (i < (*doc).cap) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            if ((*ep).used && (*ep).key_hash == kh && (*ep).kind == 2) {
+                return (*ep).f_val;
+            }
+            i = i + 1;
+        }
+        return def_val;
+    }
+}
+
+fn sp_save_push_i32(b: *SpByteBuf, v: i32): void {
+    sp_byte_buf_append_u8(b, v & 255);
+    sp_byte_buf_append_u8(b, (v >> 8) & 255);
+    sp_byte_buf_append_u8(b, (v >> 16) & 255);
+    sp_byte_buf_append_u8(b, (v >> 24) & 255);
+}
+
+fn sp_save_push_i64(b: *SpByteBuf, v: i64): void {
+    mut k: i32 = 0;
+    while (k < 8) {
+        let sh: i64 = (k as i64) * (8 as i64);
+        sp_byte_buf_append_u8(b, ((v >> sh) & (255 as i64)) as i32);
+        k = k + 1;
+    }
+}
+
+fn sp_save_write_atomic(doc: *SpSaveDoc, path: string, tmp_path: string): bool {
+    unsafe {
+        mut buf: SpByteBuf = sp_byte_buf_create(512 as i64);
+        // Magic "SPSV" + version + count
+        sp_byte_buf_append_u8(&buf, 83); sp_byte_buf_append_u8(&buf, 80);
+        sp_byte_buf_append_u8(&buf, 83); sp_byte_buf_append_u8(&buf, 86);
+        sp_save_push_i32(&buf, (*doc).version);
+        sp_save_push_i32(&buf, (*doc).count);
+
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut i: i32 = 0;
+        while (i < (*doc).cap) {
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            if ((*ep).used) {
+                sp_save_push_i64(&buf, (*ep).key_hash);
+                sp_byte_buf_append_u8(&buf, (*ep).kind & 255);
+                if ((*ep).kind == 1) {
+                    sp_save_push_i32(&buf, (*ep).i_val);
+                } else {
+                    mut fv: f32 = (*ep).f_val;
+                    let iv: i32 = *((&fv) as *i32);
+                    sp_save_push_i32(&buf, iv);
+                }
+            }
+            i = i + 1;
+        }
+
+        let wrote: bool = sp_byte_buf_write_file(&buf, tmp_path);
+        sp_byte_buf_destroy(buf);
+        if (!wrote) { return false; }
+        // MOVEFILE_REPLACE_EXISTING = 1
+        return MoveFileExA(tmp_path, path, 1) != 0;
+    }
+}
+
+// Migration hook: v1 -> v2 (adds default difficulty=1 if missing)
+fn sp_save_migrate(doc: *SpSaveDoc): void {
+    unsafe {
+        if ((*doc).version == 1) {
+            if (sp_save_get_i32(doc, "difficulty", -1) == -1) {
+                sp_save_set_i32(doc, "difficulty", 1);
+            }
+            (*doc).version = 2;
+        }
+    }
+}
+
+fn sp_save_load(doc: *SpSaveDoc, path: string): bool {
+    mut buf: SpByteBuf = sp_byte_buf_from_file(path);
+    if (buf.len < (12 as i64)) {
+        sp_byte_buf_destroy(buf);
+        return false;
+    }
+    mut r: SpByteReader = sp_byte_reader_make(&buf);
+    if (sp_br_u8(&r) != 83 || sp_br_u8(&r) != 80 || sp_br_u8(&r) != 83 || sp_br_u8(&r) != 86) {
+        sp_byte_buf_destroy(buf);
+        return false;
+    }
+    let ver: i32 = sp_br_i32_le(&r);
+    let cnt: i32 = sp_br_i32_le(&r);
+    unsafe {
+        (*doc).version = ver;
+        (*doc).migrated_from = ver;
+        (*doc).count = 0;
+        memset((*doc).entries as *void, 0, ((*doc).cap as i64) * (sizeof(SpSaveEntry) as i64));
+
+        let esz: i64 = sizeof(SpSaveEntry) as i64;
+        mut i: i32 = 0;
+        while (i < cnt && i < (*doc).cap && sp_br_remaining(&r) >= (13 as i64)) {
+            mut kh: i64 = 0 as i64;
+            mut kb: i32 = 0;
+            while (kb < 8) {
+                let bv: i64 = sp_br_u8(&r) as i64;
+                let sh: i64 = (kb as i64) * (8 as i64);
+                kh = kh | (bv << sh);
+                kb = kb + 1;
+            }
+            let kind: i32 = sp_br_u8(&r);
+            let raw_v: i32 = sp_br_i32_le(&r);
+
+            let ep: *SpSaveEntry = (((*doc).entries as i64) + ((i as i64) * esz)) as *SpSaveEntry;
+            (*ep).used = true;
+            (*ep).key_hash = kh;
+            (*ep).kind = kind;
+            if (kind == 1) {
+                (*ep).i_val = raw_v;
+                (*ep).f_val = 0.0 as f32;
+            } else {
+                mut tmp_i: i32 = raw_v;
+                (*ep).f_val = *((&tmp_i) as *f32);
+                (*ep).i_val = 0;
+            }
+            (*doc).count = (*doc).count + 1;
+            i = i + 1;
+        }
+    }
+    sp_byte_buf_destroy(buf);
+    sp_save_migrate(doc);
+    return true;
+}
+

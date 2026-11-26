@@ -1,0 +1,683 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Central Asset & Resource Manager
+// Features:
+//   - Path normalization & duplicate-load prevention
+//   - Generational SpAssetHandle { id, generation, kind }
+//   - Reference counting (retain / release) & dependency graph edges
+//   - Memory budget accounting & built-in missing/invalid placeholder fallback
+//   - Dev-mode Hot Reloading (GetFileAttributesExA mtime polling -> staging ->
+//     atomic swap -> deferred old-resource destruction)
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+import "../gfx/texture_manager.sph";
+import "binary.sph";
+import "image_decoders.sph";
+import "audio_decoder.sph";
+import "font_asset.sph";
+import "data_assets.sph";
+
+fn sp_asset_none(): i32        { return 0; }
+fn sp_asset_texture(): i32     { return 1; }
+fn sp_asset_audio(): i32       { return 2; }
+fn sp_asset_font(): i32        { return 3; }
+fn sp_asset_spritesheet(): i32 { return 4; }
+fn sp_asset_anim(): i32        { return 5; }
+fn sp_asset_shader(): i32      { return 6; }
+fn sp_asset_text(): i32        { return 7; }
+
+struct SpAssetHandle {
+    id: i32,
+    generation: i32,
+    kind: i32,
+}
+
+fn sp_asset_handle_null(): SpAssetHandle {
+    return SpAssetHandle { id: -1, generation: 0, kind: sp_asset_none() };
+}
+
+struct SpAssetDepEdge {
+    parent_id: i32,
+    child_id: i32,
+    child_gen: i32,
+    used: bool,
+}
+
+struct SpAssetDeferredFree {
+    kind: i32,
+    ptr: *void,
+}
+
+struct SpAssetSlot {
+    used: bool,
+    is_placeholder: bool,
+    id: i32,
+    generation: i32,
+    kind: i32,
+    ref_count: i32,
+    byte_size: i64,
+    last_mtime: i64,
+    reload_count: i32,
+    path_hash: i64,
+    path_len: i32,
+    path_bytes: *void,  // 256-byte normalized path buffer
+    payload: *void,     // *SpDecodedImage, *SpDecodedAudio, *SpBitmapFont, *SpSpriteSheetAsset, *SpAnimDefAsset, *SpShaderSourceAsset, or *SpByteBuf
+    tex_id: i32,        // optional SpTextureManager ID
+}
+
+struct SpAssetManager {
+    capacity: i32,
+    count: i32,
+    total_bytes: i64,
+    budget_bytes: i64,
+    slots: *SpAssetSlot,
+
+    dep_cap: i32,
+    deps: *SpAssetDepEdge,
+
+    deferred_cap: i32,
+    deferred_count: i32,
+    deferred: *SpAssetDeferredFree,
+
+    hot_reload_enabled: bool,
+    poll_interval_frames: i32,
+    frame_counter: i32,
+
+    placeholder_img: SpDecodedImage,
+}
+
+// Normalize path ('\\' -> '/', lowercase ASCII, collapse "//") into dst_256 and return FNV-1a hash
+fn sp_asset_normalize_path(src: string, dst_256: *void, out_len: *i32): i64 {
+    unsafe {
+        memset(dst_256, 0, 256 as i64);
+        let slen: i64 = sph_string_len(src);
+        mut w: i32 = 0;
+        mut prev_slash: bool = false;
+        mut i: i64 = 0 as i64;
+        while (i < slen && w < 254) {
+            mut ch: i32 = sph_string_char_at(src, i);
+            if (ch == 92) { ch = 47; } // '\' -> '/'
+            if (ch >= 65 && ch <= 90) { ch = ch + 32; } // ASCII tolower
+            if (ch == 47) {
+                if (!prev_slash) {
+                    sp_byte_set(dst_256, w as i64, ch);
+                    w = w + 1;
+                }
+                prev_slash = true;
+            } else {
+                sp_byte_set(dst_256, w as i64, ch);
+                w = w + 1;
+                prev_slash = false;
+            }
+            i = i + (1 as i64);
+        }
+        sp_byte_set(dst_256, w as i64, 0);
+        *out_len = w;
+
+        // FNV-1a 64-bit hash
+        mut h: i64 = 1469598103934665603 as i64;
+        mut k: i32 = 0;
+        while (k < w) {
+            let b: i64 = sp_byte_get(dst_256, k as i64) as i64;
+            h = (h ^ b) * (1099511628211 as i64);
+            k = k + 1;
+        }
+        return h;
+    }
+}
+
+fn sp_asset_paths_equal(a: *void, alen: i32, b: *void, blen: i32): bool {
+    if (alen != blen) { return false; }
+    mut i: i32 = 0;
+    while (i < alen) {
+        if (sp_byte_get(a, i as i64) != sp_byte_get(b, i as i64)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sp_asset_get_mtime(path: string): i64 {
+    unsafe {
+        // WIN32_FILE_ATTRIBUTE_DATA = 36 bytes (10 x i32)
+        // ftLastWriteTime: dwLowDateTime at index 5 (offset 20), dwHighDateTime at index 6 (offset 24)
+        mut info: [i32; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let ok: i32 = GetFileAttributesExA(path, 0, (&info[0]) as *void);
+        if (ok == 0) { return 0 as i64; }
+        let lo: i64 = (info[5] as i64) & (4294967295 as i64);
+        let hi: i64 = (info[6] as i64) & (4294967295 as i64);
+        return (hi << 32) | lo;
+    }
+}
+
+fn sp_asset_make_placeholder_img(): SpDecodedImage {
+    let w: i32 = 16;
+    let h: i32 = 16;
+    let bytes: i64 = ((w * h) as i64) * (4 as i64);
+    unsafe {
+        let px: *i32 = sph_alloc(bytes) as *i32;
+        mut y: i32 = 0;
+        while (y < h) {
+            mut x: i32 = 0;
+            while (x < w) {
+                let checker: bool = (((x / 4) + (y / 4)) & 1) == 0;
+                mut col: i32 = -16777216; // opaque black
+                if (checker) { col = -65281; } // 0xFFFF00FF opaque magenta
+                let idx: i64 = ((y as i64) * (w as i64)) + (x as i64);
+                *(((px as i64) + (idx * (4 as i64))) as *i32) = col;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return SpDecodedImage { valid: true, width: w, height: h, pixels: px, byte_size: bytes };
+    }
+}
+
+fn sp_asset_free_payload(kind: i32, ptr: *void): void {
+    unsafe {
+        if ((ptr as i64) == (0 as i64)) { return; }
+        if (kind == sp_asset_texture()) {
+            let ip: *SpDecodedImage = ptr as *SpDecodedImage;
+            if (((*ip).pixels as i64) != (0 as i64)) { sph_free((*ip).pixels as *void); }
+            sph_free(ptr);
+        } else if (kind == sp_asset_audio()) {
+            let ap: *SpDecodedAudio = ptr as *SpDecodedAudio;
+            if (((*ap).samples as i64) != (0 as i64)) { sph_free((*ap).samples as *void); }
+            sph_free(ptr);
+        } else if (kind == sp_asset_font()) {
+            let fp: *SpBitmapFont = ptr as *SpBitmapFont;
+            if (((*fp).glyphs as i64) != (0 as i64)) { sph_free((*fp).glyphs as *void); }
+            sph_free(ptr);
+        } else if (kind == sp_asset_spritesheet()) {
+            let sp: *SpSpriteSheetAsset = ptr as *SpSpriteSheetAsset;
+            if (((*sp).regions as i64) != (0 as i64)) { sph_free((*sp).regions as *void); }
+            sph_free(ptr);
+        } else if (kind == sp_asset_anim()) {
+            let anp: *SpAnimDefAsset = ptr as *SpAnimDefAsset;
+            if (((*anp).frames as i64) != (0 as i64)) { sph_free((*anp).frames as *void); }
+            sph_free(ptr);
+        } else if (kind == sp_asset_shader() || kind == sp_asset_text()) {
+            let bp: *SpByteBuf = ptr as *SpByteBuf;
+            if (((*bp).data as i64) != (0 as i64)) { sph_free((*bp).data); }
+            sph_free(ptr);
+        } else {
+            sph_free(ptr);
+        }
+    }
+}
+
+fn sp_asset_mgr_create(capacity: i32, budget_bytes: i64): SpAssetManager {
+    mut cap: i32 = capacity;
+    if (cap < 32) { cap = 32; }
+    let dcap: i32 = cap * 2;
+    let def_cap: i32 = 64;
+    let ssz: i64 = sizeof(SpAssetSlot) as i64;
+    let dsz: i64 = sizeof(SpAssetDepEdge) as i64;
+    let fsz: i64 = sizeof(SpAssetDeferredFree) as i64;
+
+    unsafe {
+        let smem: *SpAssetSlot = sph_alloc((cap as i64) * ssz) as *SpAssetSlot;
+        let dmem: *SpAssetDepEdge = sph_alloc((dcap as i64) * dsz) as *SpAssetDepEdge;
+        let fmem: *SpAssetDeferredFree = sph_alloc((def_cap as i64) * fsz) as *SpAssetDeferredFree;
+
+        mut i: i32 = 0;
+        while (i < cap) {
+            let sp: *SpAssetSlot = ((smem as i64) + ((i as i64) * ssz)) as *SpAssetSlot;
+            (*sp).used = false;
+            (*sp).is_placeholder = false;
+            (*sp).id = i;
+            (*sp).generation = 1;
+            (*sp).kind = sp_asset_none();
+            (*sp).ref_count = 0;
+            (*sp).byte_size = 0 as i64;
+            (*sp).last_mtime = 0 as i64;
+            (*sp).reload_count = 0;
+            (*sp).path_hash = 0 as i64;
+            (*sp).path_len = 0;
+            (*sp).path_bytes = sph_alloc(256 as i64);
+            memset((*sp).path_bytes, 0, 256 as i64);
+            (*sp).payload = 0 as *void;
+            (*sp).tex_id = -1;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < dcap) {
+            let dp: *SpAssetDepEdge = ((dmem as i64) + ((i as i64) * dsz)) as *SpAssetDepEdge;
+            (*dp).used = false;
+            (*dp).parent_id = -1;
+            (*dp).child_id = -1;
+            (*dp).child_gen = 0;
+            i = i + 1;
+        }
+
+        return SpAssetManager {
+            capacity: cap,
+            count: 0,
+            total_bytes: 0 as i64,
+            budget_bytes: budget_bytes,
+            slots: smem,
+            dep_cap: dcap,
+            deps: dmem,
+            deferred_cap: def_cap,
+            deferred_count: 0,
+            deferred: fmem,
+            hot_reload_enabled: false,
+            poll_interval_frames: 30,
+            frame_counter: 0,
+            placeholder_img: sp_asset_make_placeholder_img(),
+        };
+    }
+}
+
+fn sp_asset_flush_deferred(mgr: *SpAssetManager): void {
+    unsafe {
+        if ((mgr as i64) == (0 as i64)) { return; }
+        let fsz: i64 = sizeof(SpAssetDeferredFree) as i64;
+        mut i: i32 = 0;
+        while (i < (*mgr).deferred_count) {
+            let fp: *SpAssetDeferredFree = (((*mgr).deferred as i64) + ((i as i64) * fsz)) as *SpAssetDeferredFree;
+            sp_asset_free_payload((*fp).kind, (*fp).ptr);
+            i = i + 1;
+        }
+        (*mgr).deferred_count = 0;
+    }
+}
+
+fn sp_asset_mgr_destroy(&mgr: SpAssetManager): void {
+    sp_asset_flush_deferred(&mgr);
+    unsafe {
+        if ((mgr.slots as i64) != (0 as i64)) {
+            let ssz: i64 = sizeof(SpAssetSlot) as i64;
+            mut i: i32 = 0;
+            while (i < mgr.capacity) {
+                let sp: *SpAssetSlot = ((mgr.slots as i64) + ((i as i64) * ssz)) as *SpAssetSlot;
+                if ((*sp).used && !(*sp).is_placeholder) {
+                    sp_asset_free_payload((*sp).kind, (*sp).payload);
+                }
+                if (((*sp).path_bytes as i64) != (0 as i64)) {
+                    sph_free((*sp).path_bytes);
+                    (*sp).path_bytes = 0 as *void;
+                }
+                i = i + 1;
+            }
+            sph_free(mgr.slots as *void);
+            mgr.slots = 0 as *SpAssetSlot;
+        }
+        if ((mgr.deps as i64) != (0 as i64)) { sph_free(mgr.deps as *void); mgr.deps = 0 as *SpAssetDepEdge; }
+        if ((mgr.deferred as i64) != (0 as i64)) { sph_free(mgr.deferred as *void); mgr.deferred = 0 as *SpAssetDeferredFree; }
+    }
+    sp_decoded_image_free(mgr.placeholder_img);
+    mgr.count = 0;
+    mgr.total_bytes = 0 as i64;
+}
+
+fn sp_asset_get_slot(mgr: *SpAssetManager, h: SpAssetHandle): *SpAssetSlot {
+    unsafe {
+        if ((mgr as i64) == (0 as i64) || h.id < 0 || h.id >= (*mgr).capacity) {
+            return 0 as *SpAssetSlot;
+        }
+        let ssz: i64 = sizeof(SpAssetSlot) as i64;
+        let sp: *SpAssetSlot = (((*mgr).slots as i64) + ((h.id as i64) * ssz)) as *SpAssetSlot;
+        if (!(*sp).used || (*sp).generation != h.generation) {
+            return 0 as *SpAssetSlot;
+        }
+        return sp;
+    }
+}
+
+fn sp_asset_find_slot_by_path(mgr: *SpAssetManager, path: string, kind: i32): i32 {
+    unsafe {
+        if ((mgr as i64) == (0 as i64)) { return 0; }
+        let tmp_p: *void = sph_alloc(256 as i64);
+        mut tmp_len: i32 = 0;
+        let h_hash: i64 = sp_asset_normalize_path(path, tmp_p, &tmp_len);
+
+        let ssz: i64 = sizeof(SpAssetSlot) as i64;
+        mut i: i32 = 0;
+        while (i < (*mgr).capacity) {
+            let sp: *SpAssetSlot = (((*mgr).slots as i64) + ((i as i64) * ssz)) as *SpAssetSlot;
+            if ((*sp).used && (*sp).kind == kind && (*sp).path_hash == h_hash) {
+                if (sp_asset_paths_equal((*sp).path_bytes, (*sp).path_len, tmp_p, tmp_len)) {
+                    sph_free(tmp_p);
+                    return i + 1; // 1-based slot ID
+                }
+            }
+            i = i + 1;
+        }
+        sph_free(tmp_p);
+        return 0;
+    }
+}
+
+fn sp_asset_handle_from_slot1(mgr: *SpAssetManager, slot1: i32): SpAssetHandle {
+    unsafe {
+        if ((mgr as i64) == (0 as i64) || slot1 <= 0 || slot1 > (*mgr).capacity) {
+            return sp_asset_handle_null();
+        }
+        let ssz: i64 = sizeof(SpAssetSlot) as i64;
+        let sp: *SpAssetSlot = (((*mgr).slots as i64) + (((slot1 - 1) as i64) * ssz)) as *SpAssetSlot;
+        return SpAssetHandle { id: (*sp).id, generation: (*sp).generation, kind: (*sp).kind };
+    }
+}
+
+fn sp_asset_retain(mgr: *SpAssetManager, h: SpAssetHandle): bool {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64)) { return false; }
+        (*sp).ref_count = (*sp).ref_count + 1;
+        return true;
+    }
+}
+
+fn sp_asset_alloc_slot(mgr: *SpAssetManager, path: string, kind: i32): *SpAssetSlot {
+    unsafe {
+        let ssz: i64 = sizeof(SpAssetSlot) as i64;
+        mut i: i32 = 0;
+        while (i < (*mgr).capacity) {
+            let sp: *SpAssetSlot = (((*mgr).slots as i64) + ((i as i64) * ssz)) as *SpAssetSlot;
+            if (!(*sp).used) {
+                (*sp).used = true;
+                (*sp).is_placeholder = false;
+                (*sp).kind = kind;
+                (*sp).ref_count = 1;
+                (*sp).byte_size = 0 as i64;
+                (*sp).last_mtime = sp_asset_get_mtime(path);
+                (*sp).reload_count = 0;
+                mut plen: i32 = 0;
+                (*sp).path_hash = sp_asset_normalize_path(path, (*sp).path_bytes, &plen);
+                (*sp).path_len = plen;
+                (*sp).payload = 0 as *void;
+                (*sp).tex_id = -1;
+                (*mgr).count = (*mgr).count + 1;
+                return sp;
+            }
+            i = i + 1;
+        }
+        return 0 as *SpAssetSlot;
+    }
+}
+
+fn sp_asset_release(mgr: *SpAssetManager, h: SpAssetHandle): bool {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64)) { return false; }
+        (*sp).ref_count = (*sp).ref_count - 1;
+        if ((*sp).ref_count <= 0) {
+            // Release child dependency edges first
+            let dsz: i64 = sizeof(SpAssetDepEdge) as i64;
+            mut i: i32 = 0;
+            while (i < (*mgr).dep_cap) {
+                let dp: *SpAssetDepEdge = (((*mgr).deps as i64) + ((i as i64) * dsz)) as *SpAssetDepEdge;
+                if ((*dp).used && (*dp).parent_id == (*sp).id) {
+                    (*dp).used = false;
+                    let ch = SpAssetHandle { id: (*dp).child_id, generation: (*dp).child_gen, kind: sp_asset_none() };
+                    sp_asset_release(mgr, ch);
+                }
+                i = i + 1;
+            }
+
+            if (!(*sp).is_placeholder) {
+                sp_asset_free_payload((*sp).kind, (*sp).payload);
+            }
+            (*mgr).total_bytes = (*mgr).total_bytes - (*sp).byte_size;
+            (*sp).payload = 0 as *void;
+            (*sp).byte_size = 0 as i64;
+            (*sp).used = false;
+            (*sp).is_placeholder = false;
+            (*sp).generation = (*sp).generation + 1;
+            (*mgr).count = (*mgr).count - 1;
+        }
+        return true;
+    }
+}
+
+fn sp_asset_add_dep(mgr: *SpAssetManager, parent: SpAssetHandle, child: SpAssetHandle): bool {
+    let pslot: *SpAssetSlot = sp_asset_get_slot(mgr, parent);
+    let cslot: *SpAssetSlot = sp_asset_get_slot(mgr, child);
+    unsafe {
+        if ((pslot as i64) == (0 as i64) || (cslot as i64) == (0 as i64) || parent.id == child.id) {
+            return false;
+        }
+        let dsz: i64 = sizeof(SpAssetDepEdge) as i64;
+        mut i: i32 = 0;
+        while (i < (*mgr).dep_cap) {
+            let dp: *SpAssetDepEdge = (((*mgr).deps as i64) + ((i as i64) * dsz)) as *SpAssetDepEdge;
+            if (!(*dp).used) {
+                (*dp).used = true;
+                (*dp).parent_id = parent.id;
+                (*dp).child_id = child.id;
+                (*dp).child_gen = child.generation;
+                sp_asset_retain(mgr, child);
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Typed Asset Loaders (with deduplication & placeholder fallback)
+// ----------------------------------------------------------------------------
+
+fn sp_asset_load_texture(mgr: *SpAssetManager, path: string): SpAssetHandle {
+    let slot1: i32 = sp_asset_find_slot_by_path(mgr, path, sp_asset_texture());
+    if (slot1 > 0) {
+        let existing: SpAssetHandle = sp_asset_handle_from_slot1(mgr, slot1);
+        sp_asset_retain(mgr, existing);
+        return existing;
+    }
+    unsafe {
+        let sp: *SpAssetSlot = sp_asset_alloc_slot(mgr, path, sp_asset_texture());
+        if ((sp as i64) == (0 as i64)) { return sp_asset_handle_null(); }
+
+        let decoded: SpDecodedImage = sp_decode_image_file(path);
+        if (!decoded.valid) {
+            (*sp).is_placeholder = true;
+            (*sp).payload = (&((*mgr).placeholder_img)) as *void;
+            (*sp).byte_size = 0 as i64;
+        } else {
+            let ip: *SpDecodedImage = sph_alloc(sizeof(SpDecodedImage) as i64) as *SpDecodedImage;
+            memcpy(ip as *void, (&decoded) as *void, sizeof(SpDecodedImage) as i64);
+            (*sp).payload = ip as *void;
+            (*sp).byte_size = decoded.byte_size;
+            (*mgr).total_bytes = (*mgr).total_bytes + decoded.byte_size;
+        }
+        return SpAssetHandle { id: (*sp).id, generation: (*sp).generation, kind: sp_asset_texture() };
+    }
+}
+
+fn sp_asset_load_audio(mgr: *SpAssetManager, path: string): SpAssetHandle {
+    let slot1: i32 = sp_asset_find_slot_by_path(mgr, path, sp_asset_audio());
+    if (slot1 > 0) {
+        let existing: SpAssetHandle = sp_asset_handle_from_slot1(mgr, slot1);
+        sp_asset_retain(mgr, existing);
+        return existing;
+    }
+    unsafe {
+        let sp: *SpAssetSlot = sp_asset_alloc_slot(mgr, path, sp_asset_audio());
+        if ((sp as i64) == (0 as i64)) { return sp_asset_handle_null(); }
+
+        let decoded: SpDecodedAudio = sp_decode_audio_file(path);
+        let ap: *SpDecodedAudio = sph_alloc(sizeof(SpDecodedAudio) as i64) as *SpDecodedAudio;
+        memcpy(ap as *void, (&decoded) as *void, sizeof(SpDecodedAudio) as i64);
+        (*sp).payload = ap as *void;
+        (*sp).byte_size = decoded.byte_size;
+        (*mgr).total_bytes = (*mgr).total_bytes + decoded.byte_size;
+        return SpAssetHandle { id: (*sp).id, generation: (*sp).generation, kind: sp_asset_audio() };
+    }
+}
+
+fn sp_asset_load_anim_def(mgr: *SpAssetManager, path: string): SpAssetHandle {
+    let slot1: i32 = sp_asset_find_slot_by_path(mgr, path, sp_asset_anim());
+    if (slot1 > 0) {
+        let existing: SpAssetHandle = sp_asset_handle_from_slot1(mgr, slot1);
+        sp_asset_retain(mgr, existing);
+        return existing;
+    }
+    unsafe {
+        let sp: *SpAssetSlot = sp_asset_alloc_slot(mgr, path, sp_asset_anim());
+        if ((sp as i64) == (0 as i64)) { return sp_asset_handle_null(); }
+
+        mut buf: SpByteBuf = sp_byte_buf_from_file(path);
+        let anim: SpAnimDefAsset = sp_anim_def_parse(&buf);
+        sp_byte_buf_destroy(buf);
+
+        let anp: *SpAnimDefAsset = sph_alloc(sizeof(SpAnimDefAsset) as i64) as *SpAnimDefAsset;
+        memcpy(anp as *void, (&anim) as *void, sizeof(SpAnimDefAsset) as i64);
+        (*sp).payload = anp as *void;
+        (*sp).byte_size = (anim.frame_count as i64) * (4 as i64);
+        (*mgr).total_bytes = (*mgr).total_bytes + (*sp).byte_size;
+        return SpAssetHandle { id: (*sp).id, generation: (*sp).generation, kind: sp_asset_anim() };
+    }
+}
+
+fn sp_asset_load_text(mgr: *SpAssetManager, path: string): SpAssetHandle {
+    let slot1: i32 = sp_asset_find_slot_by_path(mgr, path, sp_asset_text());
+    if (slot1 > 0) {
+        let existing: SpAssetHandle = sp_asset_handle_from_slot1(mgr, slot1);
+        sp_asset_retain(mgr, existing);
+        return existing;
+    }
+    unsafe {
+        let sp: *SpAssetSlot = sp_asset_alloc_slot(mgr, path, sp_asset_text());
+        if ((sp as i64) == (0 as i64)) { return sp_asset_handle_null(); }
+
+        let buf: SpByteBuf = sp_byte_buf_from_file(path);
+        let bp: *SpByteBuf = sph_alloc(sizeof(SpByteBuf) as i64) as *SpByteBuf;
+        memcpy(bp as *void, (&buf) as *void, sizeof(SpByteBuf) as i64);
+        (*sp).payload = bp as *void;
+        (*sp).byte_size = buf.len;
+        (*mgr).total_bytes = (*mgr).total_bytes + buf.len;
+        return SpAssetHandle { id: (*sp).id, generation: (*sp).generation, kind: sp_asset_text() };
+    }
+}
+
+fn sp_asset_get_image(mgr: *SpAssetManager, h: SpAssetHandle): *SpDecodedImage {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64) || (*sp).kind != sp_asset_texture()) {
+            return &((*mgr).placeholder_img);
+        }
+        return (*sp).payload as *SpDecodedImage;
+    }
+}
+
+fn sp_asset_get_audio(mgr: *SpAssetManager, h: SpAssetHandle): *SpDecodedAudio {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64) || (*sp).kind != sp_asset_audio()) {
+            return 0 as *SpDecodedAudio;
+        }
+        return (*sp).payload as *SpDecodedAudio;
+    }
+}
+
+fn sp_asset_get_anim_def(mgr: *SpAssetManager, h: SpAssetHandle): *SpAnimDefAsset {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64) || (*sp).kind != sp_asset_anim()) {
+            return 0 as *SpAnimDefAsset;
+        }
+        return (*sp).payload as *SpAnimDefAsset;
+    }
+}
+
+fn sp_asset_get_text(mgr: *SpAssetManager, h: SpAssetHandle): *SpByteBuf {
+    let sp: *SpAssetSlot = sp_asset_get_slot(mgr, h);
+    unsafe {
+        if ((sp as i64) == (0 as i64) || (*sp).kind != sp_asset_text()) {
+            return 0 as *SpByteBuf;
+        }
+        return (*sp).payload as *SpByteBuf;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Dev-Mode Hot Reloading (Staging -> Validation -> Atomic Swap -> Deferred Free)
+// ----------------------------------------------------------------------------
+
+fn sp_asset_enable_hot_reload(mgr: *SpAssetManager, enabled: bool, poll_interval: i32): void {
+    unsafe {
+        if ((mgr as i64) == (0 as i64)) { return; }
+        (*mgr).hot_reload_enabled = enabled;
+        if (poll_interval > 0) { (*mgr).poll_interval_frames = poll_interval; }
+        else { (*mgr).poll_interval_frames = 1; }
+    }
+}
+
+fn sp_asset_queue_deferred_free(mgr: *SpAssetManager, kind: i32, ptr: *void): void {
+    unsafe {
+        if ((ptr as i64) == (0 as i64)) { return; }
+        if ((*mgr).deferred_count < (*mgr).deferred_cap) {
+            let fsz: i64 = sizeof(SpAssetDeferredFree) as i64;
+            let fp: *SpAssetDeferredFree = (((*mgr).deferred as i64) + (((*mgr).deferred_count as i64) * fsz)) as *SpAssetDeferredFree;
+            (*fp).kind = kind;
+            (*fp).ptr = ptr;
+            (*mgr).deferred_count = (*mgr).deferred_count + 1;
+        } else {
+            sp_asset_free_payload(kind, ptr);
+        }
+    }
+}
+
+fn sp_asset_hot_reload_slot(mgr: *SpAssetManager, sp: *SpAssetSlot, path: string): bool {
+    unsafe {
+        let new_mtime: i64 = sp_asset_get_mtime(path);
+        if (new_mtime == (0 as i64) || new_mtime == (*sp).last_mtime) {
+            return false;
+        }
+        if ((*sp).kind == sp_asset_texture()) {
+            let staged: SpDecodedImage = sp_decode_image_file(path);
+            if (!staged.valid) { return false; } // Keep existing valid resource!
+            let new_ip: *SpDecodedImage = sph_alloc(sizeof(SpDecodedImage) as i64) as *SpDecodedImage;
+            memcpy(new_ip as *void, (&staged) as *void, sizeof(SpDecodedImage) as i64);
+            let old_ptr: *void = (*sp).payload;
+            let was_ph: bool = (*sp).is_placeholder;
+            (*mgr).total_bytes = ((*mgr).total_bytes - (*sp).byte_size) + staged.byte_size;
+            (*sp).payload = new_ip as *void;
+            (*sp).byte_size = staged.byte_size;
+            (*sp).is_placeholder = false;
+            (*sp).last_mtime = new_mtime;
+            (*sp).reload_count = (*sp).reload_count + 1;
+            if (!was_ph) { sp_asset_queue_deferred_free(mgr, sp_asset_texture(), old_ptr); }
+            return true;
+        }
+        if ((*sp).kind == sp_asset_text()) {
+            let staged: SpByteBuf = sp_byte_buf_from_file(path);
+            if (staged.len <= (0 as i64)) { return false; }
+            let new_bp: *SpByteBuf = sph_alloc(sizeof(SpByteBuf) as i64) as *SpByteBuf;
+            memcpy(new_bp as *void, (&staged) as *void, sizeof(SpByteBuf) as i64);
+            let old_ptr: *void = (*sp).payload;
+            (*mgr).total_bytes = ((*mgr).total_bytes - (*sp).byte_size) + staged.len;
+            (*sp).payload = new_bp as *void;
+            (*sp).byte_size = staged.len;
+            (*sp).last_mtime = new_mtime;
+            (*sp).reload_count = (*sp).reload_count + 1;
+            sp_asset_queue_deferred_free(mgr, sp_asset_text(), old_ptr);
+            return true;
+        }
+        return false;
+    }
+}
+
+fn sp_asset_poll_hot_reload(mgr: *SpAssetManager, watched_handle: SpAssetHandle, watched_path: string): i32 {
+    unsafe {
+        if ((mgr as i64) == (0 as i64) || !(*mgr).hot_reload_enabled) { return 0; }
+        (*mgr).frame_counter = (*mgr).frame_counter + 1;
+        if (((*mgr).frame_counter % (*mgr).poll_interval_frames) != 0) {
+            return 0;
+        }
+        let sp: *SpAssetSlot = sp_asset_get_slot(mgr, watched_handle);
+        if ((sp as i64) == (0 as i64)) { return 0; }
+        if (sp_asset_hot_reload_slot(mgr, sp, watched_path)) {
+            return 1;
+        }
+        return 0;
+    }
+}
+

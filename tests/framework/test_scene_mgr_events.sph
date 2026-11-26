@@ -1,0 +1,222 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Phase 2 - EventBus, SceneManager, Stack & Serialization
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+extern "C" fn remove(path: string): i32;
+
+fn assert_true(cond: bool, msg: string, &fails: i32): void {
+    if (!cond) {
+        println(msg);
+        fails = fails + 1;
+    }
+}
+
+class PriorityLogListener implements SpEventListener {
+    first_arg: i32,
+    second_arg: i32,
+    count: i32,
+    consume_on_match: bool,
+    unsub_self_id: i32,
+    bus_ptr: *SpEventBus,
+
+    fn on_event(ev: SpEvent): bool {
+        if (this.count == 0) { this.first_arg = ev.i_arg0; }
+        else if (this.count == 1) { this.second_arg = ev.i_arg0; }
+        this.count = this.count + 1;
+        unsafe {
+            if (this.unsub_self_id > 0 && ((this.bus_ptr as i64) != (0 as i64))) {
+                sp_event_unsubscribe_ptr(this.bus_ptr, this.unsub_self_id);
+                this.unsub_self_id = 0;
+            }
+        }
+        return this.consume_on_match;
+    }
+}
+
+class TestGameScene implements SpScene {
+    loaded_count: i32,
+    enter_count: i32,
+    exit_count: i32,
+    update_count: i32,
+    unload_count: i32,
+    spawn_hero: bool,
+
+    fn on_load(env: *SpSceneEnv): Result<bool, SpError> {
+        this.loaded_count = this.loaded_count + 1;
+        return Ok(true);
+    }
+    fn on_enter(env: *SpSceneEnv): void {
+        this.enter_count = this.enter_count + 1;
+        if (this.spawn_hero) {
+            unsafe {
+                let w: *SpEcsWorld = (*env).world;
+                let hero: SpEntityId = sp_ecs_create_entity(*w, "TempPlayer");
+                sp_ecs_add_transform(*w, hero, sp_transform_comp_default());
+            }
+        }
+    }
+    fn on_exit(env: *SpSceneEnv): void {
+        this.exit_count = this.exit_count + 1;
+    }
+    fn on_update(env: *SpSceneEnv, dt: f32): void {
+        this.update_count = this.update_count + 1;
+    }
+    fn on_render(env: *SpSceneEnv): void {}
+    fn on_unload(env: *SpSceneEnv): void {
+        this.unload_count = this.unload_count + 1;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    // 1. EventBus priority dispatch, consumption & safe re-entrant unsubscribe
+    mut bus: SpEventBus = sp_event_bus_create(32, 16);
+    mut rec = new PriorityLogListener();
+    rec.first_arg = 0; rec.second_arg = 0; rec.count = 0;
+    rec.consume_on_match = false;
+    rec.unsub_self_id = 0;
+    unsafe { rec.bus_ptr = 0 as *SpEventBus; }
+
+    let custom_ev: i32 = sp_ev_custom_base() + 1;
+    let sub1: i32 = sp_event_subscribe(bus, custom_ev, rec);
+    assert_true(sub1 > 0, "FAIL: event subscribe failed", fails);
+
+    mut oneshot = new PriorityLogListener();
+    oneshot.first_arg = 0; oneshot.second_arg = 0; oneshot.count = 0;
+    oneshot.consume_on_match = true;
+    unsafe { oneshot.bus_ptr = &bus; }
+    let oneshot_ev: i32 = sp_ev_custom_base() + 2;
+    oneshot.unsub_self_id = sp_event_subscribe(bus, oneshot_ev, oneshot);
+
+    mut low_ev: SpEvent = sp_event_make(custom_ev, 1, sp_entity_null(), sp_entity_null());
+    low_ev.i_arg0 = 100;
+    mut high_ev: SpEvent = sp_event_make(custom_ev, 10, sp_entity_null(), sp_entity_null());
+    high_ev.i_arg0 = 999;
+
+    sp_event_post(bus, low_ev);
+    sp_event_post(bus, high_ev);
+    let disp: i32 = sp_event_dispatch_queued(bus);
+    assert_true(disp == 2, "FAIL: expected 2 queued events dispatched", fails);
+    assert_true(rec.first_arg == 999 && rec.second_arg == 100, "FAIL: priority ordering mismatch", fails);
+
+    assert_true(sp_event_emit(bus, sp_event_make(oneshot_ev, 0, sp_entity_null(), sp_entity_null())), "FAIL: oneshot consume 1", fails);
+    assert_true(!sp_event_emit(bus, sp_event_make(oneshot_ev, 0, sp_entity_null(), sp_entity_null())), "FAIL: oneshot fired after unsub", fails);
+    assert_true(oneshot.count == 1, "FAIL: oneshot count != 1", fails);
+    sp_event_unsubscribe(bus, sub1);
+
+    // 2. SceneManager deferred switching, fade transition, overlay stack & persistent objects
+    mut cfg: SpEngineConfig = sp_config_default();
+    cfg.headless = true; cfg.audio_enabled = false; cfg.console_log = false; cfg.file_log = false;
+    mut ctx: SpEngineContext = sp_engine_context_null();
+    mut err: SpError = sp_error_make(sp_err_ok(), "Test", "");
+    assert_true(sp_engine_init(cfg, ctx, err), "FAIL: sp_engine_init", fails);
+
+    mut world: SpEcsWorld = sp_ecs_create(32);
+    let keeper: SpEntityId = sp_ecs_create_entity(world, "PersistentHUD");
+    sp_obj_set_persistent(world.objects, keeper, true);
+
+    mut sc_title = new TestGameScene();
+    sc_title.loaded_count = 0; sc_title.enter_count = 0; sc_title.exit_count = 0;
+    sc_title.update_count = 0; sc_title.unload_count = 0; sc_title.spawn_hero = true;
+
+    mut sc_play = new TestGameScene();
+    sc_play.loaded_count = 0; sc_play.enter_count = 0; sc_play.exit_count = 0;
+    sc_play.update_count = 0; sc_play.unload_count = 0; sc_play.spawn_hero = true;
+
+    mut sc_pause = new TestGameScene();
+    sc_pause.loaded_count = 0; sc_pause.enter_count = 0; sc_pause.exit_count = 0;
+    sc_pause.update_count = 0; sc_pause.unload_count = 0; sc_pause.spawn_hero = false;
+
+    mut mgr: SpSceneManager = sp_scene_mgr_create(8);
+    sp_scene_register(mgr, "title", sc_title);
+    sp_scene_register(mgr, "play", sc_play);
+    sp_scene_register(mgr, "pause", sc_pause);
+
+    unsafe {
+        mut env = SpSceneEnv { engine: &ctx, world: &world, bus: &bus };
+        assert_true(sp_scene_request_switch(mgr, "title", 0.0 as f32), "FAIL: request title", fails);
+        sp_scene_update(mgr, &env, 0.016 as f32);
+        assert_true(sc_title.enter_count == 1 && sc_title.update_count == 1, "FAIL: title enter/update", fails);
+
+        assert_true(sp_scene_request_switch(mgr, "play", 0.20 as f32), "FAIL: request play transition", fails);
+        sp_scene_update(mgr, &env, 0.06 as f32);
+        assert_true(mgr.trans_active && mgr.trans_phase == 1, "FAIL: should be fading out", fails);
+        sp_scene_update(mgr, &env, 0.06 as f32);
+        assert_true(sc_title.unload_count == 1 && sc_play.enter_count == 1, "FAIL: play should enter at midpoint", fails);
+        assert_true(sp_ecs_is_alive(world, keeper), "FAIL: persistent entity wiped on scene switch!", fails);
+        sp_scene_update(mgr, &env, 0.12 as f32);
+        assert_true(!mgr.trans_active, "FAIL: transition should finish", fails);
+
+        assert_true(sp_scene_push(mgr, "pause", &env), "FAIL: push pause", fails);
+        assert_true(mgr.stack_count == 2 && sc_pause.enter_count == 1, "FAIL: pause stack_count != 2", fails);
+        assert_true(sp_scene_pop(mgr, &env), "FAIL: pop pause", fails);
+        assert_true(mgr.stack_count == 1 && sc_pause.unload_count == 1, "FAIL: pop pause unload", fails);
+    }
+
+    // 3. Deterministic .spscene Save & Load round-trip
+    let p_ent: SpEntityId = sp_ecs_create_entity(world, "TurretBase");
+    sp_obj_set_tag(world.objects, p_ent, 7);
+    mut xf_p: SpTransformComp = sp_transform_comp_default();
+    xf_p.local_x = 250.0 as f32;
+    xf_p.local_y = 120.0 as f32;
+    sp_ecs_add_transform(world, p_ent, xf_p);
+    sp_ecs_add_sprite(world, p_ent, sp_sprite_comp_default(3, sp_recti(16, 0, 16, 16)));
+    sp_ecs_add_rigidbody(world, p_ent, sp_rigidbody_comp_default(sp_body_kinematic(), 2.0 as f32));
+
+    let c_ent: SpEntityId = sp_ecs_create_entity(world, "TurretBarrel");
+    mut xf_c: SpTransformComp = sp_transform_comp_default();
+    xf_c.local_x = 8.0 as f32;
+    xf_c.local_y = -4.0 as f32;
+    sp_ecs_add_transform(world, c_ent, xf_c);
+    sp_ecs_add_collider(world, c_ent, sp_collider_comp_aabb(0.0 as f32, 0.0 as f32, 12.0 as f32, 6.0 as f32, true));
+    sp_xform_set_parent(world, c_ent, p_ent);
+    sp_xform_sync_hierarchy(world);
+
+    let scene_path: string = "test_level.spscene";
+    assert_true(sp_scene_save_file(world, "Level_1_Test", scene_path), "FAIL: save .spscene", fails);
+
+    mut world_loaded: SpEcsWorld = sp_ecs_create(32);
+    mut sname_buf: SpFmtBuf = sp_fmt_create(64 as i64);
+    assert_true(sp_scene_load_file(world_loaded, scene_path, sname_buf), "FAIL: load .spscene", fails);
+    remove(scene_path);
+
+    let loaded_barrel: SpEntityId = sp_obj_find_by_name(world_loaded.objects, "TurretBarrel");
+    let loaded_base: SpEntityId = sp_obj_find_by_name(world_loaded.objects, "TurretBase");
+    assert_true(sp_ecs_is_alive(world_loaded, loaded_base), "FAIL: TurretBase missing after load", fails);
+    assert_true(sp_ecs_is_alive(world_loaded, loaded_barrel), "FAIL: TurretBarrel missing after load", fails);
+    assert_true(sp_obj_get_tag(world_loaded.objects, loaded_base) == 7, "FAIL: loaded tag != 7", fails);
+
+    mut lw_xf: SpTransformComp = sp_transform_comp_default();
+    assert_true(sp_xform_get_world(world_loaded, loaded_barrel, lw_xf), "FAIL: loaded barrel get_world", fails);
+    assert_true(sp_approx_eq(lw_xf.world_x, 258.0 as f32, 0.05 as f32), "FAIL: loaded barrel world_x != 258", fails);
+    assert_true(sp_approx_eq(lw_xf.world_y, 116.0 as f32, 0.05 as f32), "FAIL: loaded barrel world_y != 116", fails);
+    assert_true(sp_ecs_has_component(world_loaded, loaded_base, sp_comp_rigidbody()), "FAIL: loaded RB missing", fails);
+    assert_true(sp_ecs_has_component(world_loaded, loaded_barrel, sp_comp_collider()), "FAIL: loaded Collider missing", fails);
+
+    sp_fmt_destroy(sname_buf);
+    sp_ecs_destroy(world_loaded);
+
+    unsafe {
+        mut env_end = SpSceneEnv { engine: &ctx, world: &world, bus: &bus };
+        sp_scene_render(mgr, &env_end);
+        sp_scene_mgr_destroy(mgr, &env_end);
+    }
+    sp_ecs_destroy(world);
+    sp_event_bus_destroy(bus);
+    sp_engine_shutdown(ctx);
+
+    assert_true(sph_alloc_count() == sph_free_count(), "FAIL: test_scene_mgr_events leaked heap allocations", fails);
+    assert_true(sph_current_bytes() == (0 as i64), "FAIL: test_scene_mgr_events current_bytes != 0", fails);
+
+    if (fails == 0) {
+        println("PASS: test_scene_mgr_events (EventBus, SceneManager stack/fade, .spscene IO, zero leaks)");
+        return 0;
+    }
+    return 1;
+}

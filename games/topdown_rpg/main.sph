@@ -1,0 +1,54 @@
+<?php
+
+// ============================================================================
+// Top-Down RPG - Standalone Executable Entry Point
+// ============================================================================
+
+import "rpg_core.sph";
+
+fn main(): i32 {
+    let w: i32 = 640;
+    let h: i32 = 480;
+    mut win: SpWindow = sp_window_create("SantientPHP Top-Down RPG", w, h, false);
+    if (!sp_window_is_valid(win)) { return 1; }
+
+    mut cvs: SpCanvas = sp_canvas_create(win.hwnd, w, h);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(16);
+    mut backend = new SpCanvasBackend();
+    backend.state = sp_canvas_state_create(&cvs, &tmgr, w, h);
+
+    let g: *SpRpgGame = sp_rpg_create();
+    mut clk: SpClock = sp_clock_create();
+    mut inp_raw: SpRawInput = sp_raw_input_create();
+
+    while (sp_window_pump(win)) {
+        let dt: f32 = sp_clock_tick(clk, 0.05 as f32);
+        sp_raw_input_poll(inp_raw, win, cvs.handle);
+        unsafe {
+            mut dx: f32 = 0.0 as f32;
+            mut dy: f32 = 0.0 as f32;
+            if (sp_raw_is_down(inp_raw, sp_key_a()) || sp_raw_is_down(inp_raw, sp_key_left())) { dx = dx - (1.0 as f32); }
+            if (sp_raw_is_down(inp_raw, sp_key_d()) || sp_raw_is_down(inp_raw, sp_key_right())) { dx = dx + (1.0 as f32); }
+            if (sp_raw_is_down(inp_raw, sp_key_w()) || sp_raw_is_down(inp_raw, sp_key_up())) { dy = dy - (1.0 as f32); }
+            if (sp_raw_is_down(inp_raw, sp_key_s()) || sp_raw_is_down(inp_raw, sp_key_down())) { dy = dy + (1.0 as f32); }
+            if (sp_raw_just_pressed(inp_raw, sp_key_e())) { sp_rpg_interact_npc(g); }
+            if (sp_raw_just_pressed(inp_raw, sp_key_space())) { sp_rpg_attack(g); }
+            if (sp_raw_just_pressed(inp_raw, sp_key_1())) { sp_rpg_setup_map(g, 0); }
+            if (sp_raw_just_pressed(inp_raw, sp_key_2())) { sp_rpg_setup_map(g, 1); }
+            if (sp_raw_just_pressed(inp_raw, sp_key_f5())) { sp_rpg_save_slot(g, "rpg_save.sav", "rpg_save.tmp"); }
+            sp_rpg_step(g, dx, dy, dt);
+        }
+
+        backend.begin_frame(-16777216);
+        sp_rpg_render(g, backend);
+        backend.end_frame();
+        sp_sleep_ms(16);
+    }
+
+    sp_rpg_destroy(g);
+    sp_canvas_state_destroy(backend.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_window_close(win);
+    return 0;
+}

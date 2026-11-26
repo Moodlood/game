@@ -1,0 +1,313 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Centralized Engine Lifecycle & Main Loop
+// Owns subsystem init, config validation, fixed-timestep loop, and shutdown.
+// ============================================================================
+
+import "runtime_ffi.sph";
+import "error.sph";
+import "fmt.sph";
+import "log.sph";
+import "config.sph";
+import "../math/simd.sph";
+import "../platform/time.sph";
+import "../platform/window.sph";
+import "../platform/input_raw.sph";
+import "../gfx/canvas.sph";
+import "../gfx/gl_context.sph";
+import "../gfx/texture_manager.sph";
+import "../audio/audio_legacy.sph";
+
+struct SpFrameStats {
+    fps: i32,
+    frame_time_ms: f32,
+    update_time_ms: f32,
+    render_time_ms: f32,
+    frame_count: i64,
+    fps_accum: i32,
+    fps_timer: f32,
+    fixed_accum: f32,
+}
+
+struct SpEngineContext {
+    config: SpEngineConfig,
+    logger: SpLogger,
+    simd: SpSimdCaps,
+    window: SpWindow,
+    canvas: SpCanvas,
+    gl: SpGLContext,
+    tex_mgr: SpTextureManager,
+    active_renderer: i32,
+    clock: SpClock,
+    input: SpRawInput,
+    stats: SpFrameStats,
+    hud_buf: SpFmtBuf,
+    audio_active: bool,
+    is_running: bool,
+    is_initialized: bool,
+    exit_code: i32,
+}
+
+interface SpGameApp {
+    fn on_init(ctx: *SpEngineContext): Result<bool, SpError>;
+    fn on_fixed_update(ctx: *SpEngineContext, fixed_dt: f32): void;
+    fn on_update(ctx: *SpEngineContext, dt: f32): void;
+    fn on_render(ctx: *SpEngineContext): void;
+    fn on_shutdown(ctx: *SpEngineContext): void;
+}
+
+fn sp_engine_context_null(): SpEngineContext {
+    unsafe {
+        let stats = SpFrameStats {
+            fps: 60, frame_time_ms: 16.6 as f32, update_time_ms: 0.0 as f32,
+            render_time_ms: 0.0 as f32, frame_count: 0 as i64, fps_accum: 0,
+            fps_timer: 0.0 as f32, fixed_accum: 0.0 as f32,
+        };
+        let logger = SpLogger {
+            min_level: sp_log_level_info(), console_enabled: false, file_enabled: false,
+            file_path: "", start_ms: 0 as i64,
+            fmt_buf: SpFmtBuf { ptr: 0 as *u8, len: 0 as i64, cap: 0 as i64 },
+        };
+        let simd = SpSimdCaps {
+            has_sse: false, has_sse2: false, has_sse3: false, has_sse41: false, has_avx: false,
+        };
+        let empty_tm = SpTextureManager {
+            capacity: 0, count: 0, total_bytes: 0 as i64, next_id: 1,
+            entries: 0 as *SpTextureEntry,
+        };
+        return SpEngineContext {
+            config: sp_config_default(),
+            logger: logger,
+            simd: simd,
+            window: sp_window_create_null(),
+            canvas: sp_canvas_create_null(),
+            gl: sp_gl_create_null(),
+            tex_mgr: empty_tm,
+            active_renderer: sp_renderer_software_canvas(),
+            clock: sp_clock_create(),
+            input: sp_raw_input_create(),
+            stats: stats,
+            hud_buf: SpFmtBuf { ptr: 0 as *u8, len: 0 as i64, cap: 0 as i64 },
+            audio_active: false,
+            is_running: false,
+            is_initialized: false,
+            exit_code: 0,
+        };
+    }
+}
+
+fn sp_engine_init(cfg: SpEngineConfig, &out_ctx: SpEngineContext, &out_err: SpError): bool {
+    if (!sp_config_check(cfg, out_err)) {
+        return false;
+    }
+    out_ctx = sp_engine_init_unchecked(cfg);
+    return true;
+}
+
+fn sp_engine_init_unchecked(cfg: SpEngineConfig): SpEngineContext {
+    if (!cfg.headless && cfg.console_log) {
+        sp_attach_parent_console();
+    }
+
+    mut logger: SpLogger = sp_log_create(cfg.log_level, cfg.console_log, cfg.file_log, cfg.log_file_path);
+    sp_log_info(logger, "Engine", "Initializing SantientPHP 2D Game Framework v0.3.0...");
+
+    let simd: SpSimdCaps = sp_simd_detect();
+    if (simd.has_avx) {
+        sp_log_info(logger, "SIMD", "CPU capabilities: SSE2 + AVX active.");
+    } else if (simd.has_sse2) {
+        sp_log_info(logger, "SIMD", "CPU capabilities: SSE2 active.");
+    } else {
+        sp_log_info(logger, "SIMD", "CPU capabilities: scalar portable path.");
+    }
+
+    mut win: SpWindow = sp_window_create_null();
+    mut canvas: SpCanvas = sp_canvas_create_null();
+    mut gl: SpGLContext = sp_gl_create_null();
+    mut active_rend: i32 = sp_renderer_software_canvas();
+
+    if (!cfg.headless) {
+        win = sp_window_create(cfg.app_title, cfg.window_width, cfg.window_height, cfg.fullscreen);
+        if (!sp_window_is_valid(win)) {
+            sp_log_error(logger, "Platform", "Failed to create native Win32 window.");
+        } else {
+            sp_log_info(logger, "Platform", "Native Win32 window created.");
+        }
+
+        if (cfg.renderer == sp_renderer_opengl()) {
+            gl = sp_gl_create(win.hwnd, cfg.render_width, cfg.render_height);
+            if (gl.is_active) {
+                active_rend = sp_renderer_opengl();
+                sp_log_info(logger, "Renderer", "Hardware OpenGL 2D surface initialized.");
+            } else {
+                sp_log_warn(logger, "Renderer", "OpenGL unavailable; falling back to SoftwareCanvas.");
+                canvas = sp_canvas_create(win.hwnd, cfg.render_width, cfg.render_height);
+            }
+        } else {
+            // Auto & SoftwareCanvas: keep canvas primary without SetPixelFormat conflict on HWND
+            canvas = sp_canvas_create(win.hwnd, cfg.render_width, cfg.render_height);
+            sp_log_info(logger, "Renderer", "SoftwareCanvas SIMD framebuffer active.");
+        }
+    } else {
+        sp_log_info(logger, "Engine", "Headless mode active (window/audio skipped).");
+    }
+
+    mut audio_ok: bool = false;
+    if (!cfg.headless && cfg.audio_enabled) {
+        sp_audio_compat_init(cfg.master_volume);
+        audio_ok = true;
+        sp_log_info(logger, "Audio", "WinMM 44.1 kHz audio subsystem initialized.");
+    }
+
+    let stats = SpFrameStats {
+        fps: cfg.target_fps,
+        frame_time_ms: (16.6 as f32),
+        update_time_ms: 0.0 as f32,
+        render_time_ms: 0.0 as f32,
+        frame_count: 0 as i64,
+        fps_accum: 0,
+        fps_timer: 0.0 as f32,
+        fixed_accum: 0.0 as f32,
+    };
+
+    return SpEngineContext {
+        config: cfg,
+        logger: logger,
+        simd: simd,
+        window: win,
+        canvas: canvas,
+        gl: gl,
+        tex_mgr: sp_tex_mgr_create(64),
+        active_renderer: active_rend,
+        clock: sp_clock_create(),
+        input: sp_raw_input_create(),
+        stats: stats,
+        hud_buf: sp_fmt_create(512 as i64),
+        audio_active: audio_ok,
+        is_running: true,
+        is_initialized: true,
+        exit_code: 0,
+    };
+}
+
+fn sp_engine_request_quit(&ctx: SpEngineContext, exit_code: i32): void {
+    ctx.exit_code = exit_code;
+    ctx.is_running = false;
+}
+
+fn sp_engine_step(&ctx: SpEngineContext, app: SpGameApp, override_dt: f32): bool {
+    if (!ctx.is_running) { return false; }
+
+    if (!ctx.config.headless) {
+        let alive: bool = sp_window_pump(ctx.window);
+        if (!alive) {
+            ctx.is_running = false;
+            return false;
+        }
+    }
+
+    mut dt: f32 = override_dt;
+    if (dt <= (0.0 as f32)) {
+        dt = sp_clock_tick(ctx.clock, ctx.config.max_frame_dt);
+    }
+    ctx.stats.frame_time_ms = dt * (1000.0 as f32);
+    ctx.stats.frame_count = ctx.stats.frame_count + (1 as i64);
+
+    ctx.stats.fps_accum = ctx.stats.fps_accum + 1;
+    ctx.stats.fps_timer = ctx.stats.fps_timer + dt;
+    if (ctx.stats.fps_timer >= (1.0 as f32)) {
+        ctx.stats.fps = ctx.stats.fps_accum;
+        ctx.stats.fps_accum = 0;
+        ctx.stats.fps_timer = ctx.stats.fps_timer - (1.0 as f32);
+    }
+
+    if (!ctx.config.headless) {
+        sp_raw_input_poll(ctx.input, ctx.window, ctx.canvas.handle);
+    }
+
+    let t_upd0: i64 = sp_clock_now_ticks();
+    ctx.stats.fixed_accum = ctx.stats.fixed_accum + dt;
+    mut steps: i32 = 0;
+    while (ctx.stats.fixed_accum >= ctx.config.fixed_dt && steps < 4) {
+        app.on_fixed_update(&ctx, ctx.config.fixed_dt);
+        ctx.stats.fixed_accum = ctx.stats.fixed_accum - ctx.config.fixed_dt;
+        steps = steps + 1;
+    }
+
+    app.on_update(&ctx, dt);
+    let t_upd1: i64 = sp_clock_now_ticks();
+    ctx.stats.update_time_ms = sp_clock_ticks_to_ms(ctx.clock, t_upd1 - t_upd0);
+
+    if (!ctx.config.headless && ctx.is_running) {
+        let t_ren0: i64 = sp_clock_now_ticks();
+        app.on_render(&ctx);
+        if (ctx.canvas.is_valid) {
+            sp_canvas_present(ctx.canvas);
+        } else if (ctx.gl.is_active) {
+            sp_gl_end_frame(ctx.gl);
+        }
+        let t_ren1: i64 = sp_clock_now_ticks();
+        ctx.stats.render_time_ms = sp_clock_ticks_to_ms(ctx.clock, t_ren1 - t_ren0);
+    }
+
+    return ctx.is_running;
+}
+
+fn sp_engine_shutdown(&ctx: SpEngineContext): void {
+    if (!ctx.is_initialized) { return; }
+    sp_log_info(ctx.logger, "Engine", "Shutting down framework subsystems...");
+
+    if (ctx.audio_active) {
+        sp_audio_compat_shutdown();
+        ctx.audio_active = false;
+    }
+    if (ctx.canvas.is_valid) {
+        sp_canvas_destroy(ctx.canvas);
+    }
+    sp_tex_mgr_destroy(ctx.tex_mgr);
+    if (!ctx.config.headless && sp_window_is_valid(ctx.window)) {
+        sp_window_close(ctx.window);
+    }
+    sp_fmt_destroy(ctx.hud_buf);
+
+    sp_log_info(ctx.logger, "Engine", "Engine exited cleanly.");
+    sp_log_destroy(ctx.logger);
+    ctx.is_initialized = false;
+}
+
+fn sp_engine_run(cfg: SpEngineConfig, app: SpGameApp): i32 {
+    mut err: SpError = sp_error_make(sp_err_ok(), "Config", "");
+    if (!sp_config_check(cfg, err)) {
+        // Log validation failure cleanly before exiting
+        mut err_log: SpLogger = sp_log_create(sp_log_level_error(), true, cfg.file_log, cfg.log_file_path);
+        sp_log_sp_error(err_log, err);
+        sp_log_destroy(err_log);
+        return 1;
+    }
+
+    mut ctx: SpEngineContext = sp_engine_init_unchecked(cfg);
+    let init_res = app.on_init(&ctx);
+    let init_failed: bool = init_res.is_err();
+    init_res.destroy();
+    if (init_failed) {
+        sp_log_error(ctx.logger, "App", "Application on_init failed; shutting down.");
+        app.on_shutdown(&ctx);
+        sp_engine_shutdown(ctx);
+        return 1;
+    }
+
+    sp_log_info(ctx.logger, "Engine", "Entering main loop.");
+    while (ctx.is_running) {
+        sp_engine_step(ctx, app, 0.0 as f32);
+        if (!ctx.config.headless && ctx.is_running && ctx.config.target_fps > 0) {
+            sp_sleep_ms(1);
+        }
+    }
+
+    app.on_shutdown(&ctx);
+    let code: i32 = ctx.exit_code;
+    sp_engine_shutdown(ctx);
+    sph_mem_dump_leaks();
+    return code;
+}

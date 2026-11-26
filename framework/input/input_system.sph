@@ -1,0 +1,364 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Action-Mapped Input System
+// Decouples gameplay from raw OS keys via named actions, multi-bindings
+// (Keyboard, Mouse, Gamepad buttons/axes), runtime remapping, serialized
+// profiles, and SP_EV_INPUT_ACTION event emission.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../platform/input_raw.sph";
+import "../platform/window.sph";
+import "../scene/object.sph";
+import "../scene/events.sph";
+import "../assets/binary.sph";
+import "gamepad.sph";
+
+fn sp_bind_none(): i32        { return 0; }
+fn sp_bind_key(): i32         { return 1; }
+fn sp_bind_mouse_btn(): i32   { return 2; }
+fn sp_bind_gamepad_btn(): i32 { return 3; }
+fn sp_bind_gamepad_axis(): i32 { return 4; }
+
+struct SpInputBinding {
+    used: bool,
+    kind: i32,
+    action_id: i32,
+    code: i32,     // VK code, mouse button, gamepad button, or axis index (0=lx,1=ly,2=rx,3=ry)
+    pad_idx: i32,  // 0..3
+    scale: f32,    // +1.0 or -1.0 for composite digital-to-axis
+}
+
+struct SpInputActionState {
+    used: bool,
+    id: i32,
+    down: bool,
+    prev_down: bool,
+    axis: f32,
+}
+
+struct SpInputSystem {
+    raw: SpRawInput,
+    pads: *SpGamepadState, // [4]
+    action_cap: i32,
+    actions: *SpInputActionState,
+    bind_cap: i32,
+    bindings: *SpInputBinding,
+    mouse_wheel: i32,
+    event_bus: *SpEventBus,
+}
+
+fn sp_input_sys_create(max_actions: i32, max_bindings: i32): SpInputSystem {
+    mut ac: i32 = max_actions; if (ac < 32) { ac = 64; }
+    mut bc: i32 = max_bindings; if (bc < 64) { bc = 128; }
+    let asz: i64 = sizeof(SpInputActionState) as i64;
+    let bsz: i64 = sizeof(SpInputBinding) as i64;
+    let gsz: i64 = sizeof(SpGamepadState) as i64;
+
+    unsafe {
+        let amem: *SpInputActionState = sph_alloc((ac as i64) * asz) as *SpInputActionState;
+        let bmem: *SpInputBinding = sph_alloc((bc as i64) * bsz) as *SpInputBinding;
+        let pmem: *SpGamepadState = sph_alloc((4 as i64) * gsz) as *SpGamepadState;
+
+        mut i: i32 = 0;
+        while (i < ac) {
+            let ap: *SpInputActionState = ((amem as i64) + ((i as i64) * asz)) as *SpInputActionState;
+            (*ap).used = false;
+            (*ap).id = i;
+            (*ap).down = false;
+            (*ap).prev_down = false;
+            (*ap).axis = 0.0 as f32;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < bc) {
+            let bp: *SpInputBinding = ((bmem as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            (*bp).used = false;
+            (*bp).kind = sp_bind_none();
+            (*bp).action_id = -1;
+            (*bp).code = 0;
+            (*bp).pad_idx = 0;
+            (*bp).scale = 1.0 as f32;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            let gp: *SpGamepadState = ((pmem as i64) + ((i as i64) * gsz)) as *SpGamepadState;
+            let empty_p: SpGamepadState = sp_gamepad_empty();
+            memcpy(gp as *void, (&empty_p) as *void, gsz);
+            i = i + 1;
+        }
+
+        return SpInputSystem {
+            raw: sp_raw_input_create(),
+            pads: pmem,
+            action_cap: ac,
+            actions: amem,
+            bind_cap: bc,
+            bindings: bmem,
+            mouse_wheel: 0,
+            event_bus: 0 as *SpEventBus,
+        };
+    }
+}
+
+fn sp_input_sys_destroy(&sys: SpInputSystem): void {
+    unsafe {
+        if ((sys.pads as i64) != (0 as i64)) { sph_free(sys.pads as *void); sys.pads = 0 as *SpGamepadState; }
+        if ((sys.actions as i64) != (0 as i64)) { sph_free(sys.actions as *void); sys.actions = 0 as *SpInputActionState; }
+        if ((sys.bindings as i64) != (0 as i64)) { sph_free(sys.bindings as *void); sys.bindings = 0 as *SpInputBinding; }
+    }
+}
+
+fn sp_input_set_event_bus(sys: *SpInputSystem, bus: *SpEventBus): void {
+    unsafe { (*sys).event_bus = bus; }
+}
+
+fn sp_input_register_action(sys: *SpInputSystem, action_id: i32): bool {
+    unsafe {
+        if (action_id < 0 || action_id >= (*sys).action_cap) { return false; }
+        let asz: i64 = sizeof(SpInputActionState) as i64;
+        let ap: *SpInputActionState = (((*sys).actions as i64) + ((action_id as i64) * asz)) as *SpInputActionState;
+        (*ap).used = true;
+        return true;
+    }
+}
+
+fn sp_input_add_binding(sys: *SpInputSystem, b: *SpInputBinding): bool {
+    unsafe {
+        let bsz: i64 = sizeof(SpInputBinding) as i64;
+        mut i: i32 = 0;
+        while (i < (*sys).bind_cap) {
+            let bp: *SpInputBinding = (((*sys).bindings as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            if (!(*bp).used) {
+                memcpy(bp as *void, b as *void, bsz);
+                (*bp).used = true;
+                sp_input_register_action(sys, (*bp).action_id);
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sp_input_bind_key(sys: *SpInputSystem, action_id: i32, vk: i32, scale: f32): bool {
+    mut b = SpInputBinding { used: true, kind: sp_bind_key(), action_id: action_id, code: vk, pad_idx: 0, scale: scale };
+    return sp_input_add_binding(sys, &b);
+}
+
+fn sp_input_bind_gamepad_btn(sys: *SpInputSystem, action_id: i32, pad_idx: i32, btn: i32): bool {
+    mut b = SpInputBinding { used: true, kind: sp_bind_gamepad_btn(), action_id: action_id, code: btn, pad_idx: pad_idx, scale: 1.0 as f32 };
+    return sp_input_add_binding(sys, &b);
+}
+
+fn sp_input_bind_gamepad_axis(sys: *SpInputSystem, action_id: i32, pad_idx: i32, axis_idx: i32): bool {
+    mut b = SpInputBinding { used: true, kind: sp_bind_gamepad_axis(), action_id: action_id, code: axis_idx, pad_idx: pad_idx, scale: 1.0 as f32 };
+    return sp_input_add_binding(sys, &b);
+}
+
+fn sp_input_rebind_key(sys: *SpInputSystem, action_id: i32, old_vk: i32, new_vk: i32): bool {
+    unsafe {
+        let bsz: i64 = sizeof(SpInputBinding) as i64;
+        mut i: i32 = 0;
+        while (i < (*sys).bind_cap) {
+            let bp: *SpInputBinding = (((*sys).bindings as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            if ((*bp).used && (*bp).kind == sp_bind_key() && (*bp).action_id == action_id && (*bp).code == old_vk) {
+                (*bp).code = new_vk;
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sp_input_eval(sys: *SpInputSystem): void {
+    unsafe {
+        let asz: i64 = sizeof(SpInputActionState) as i64;
+        let bsz: i64 = sizeof(SpInputBinding) as i64;
+        let gsz: i64 = sizeof(SpGamepadState) as i64;
+
+        mut a: i32 = 0;
+        while (a < (*sys).action_cap) {
+            let ap: *SpInputActionState = (((*sys).actions as i64) + ((a as i64) * asz)) as *SpInputActionState;
+            if ((*ap).used) {
+                (*ap).prev_down = (*ap).down;
+                (*ap).down = false;
+                (*ap).axis = 0.0 as f32;
+            }
+            a = a + 1;
+        }
+
+        mut i: i32 = 0;
+        while (i < (*sys).bind_cap) {
+            let bp: *SpInputBinding = (((*sys).bindings as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            if ((*bp).used && (*bp).action_id >= 0 && (*bp).action_id < (*sys).action_cap) {
+                let ap: *SpInputActionState = (((*sys).actions as i64) + (((*bp).action_id as i64) * asz)) as *SpInputActionState;
+                let k: i32 = (*bp).kind;
+                if (k == sp_bind_key() || k == sp_bind_mouse_btn()) {
+                    if (sp_raw_is_down((*sys).raw, (*bp).code)) {
+                        (*ap).down = true;
+                        (*ap).axis = sp_clamp_f32((*ap).axis + (*bp).scale, -1.0 as f32, 1.0 as f32);
+                    }
+                } else if (k == sp_bind_gamepad_btn()) {
+                    if ((*bp).pad_idx >= 0 && (*bp).pad_idx < 4) {
+                        let gp: *SpGamepadState = (((*sys).pads as i64) + (((*bp).pad_idx as i64) * gsz)) as *SpGamepadState;
+                        if (sp_gamepad_is_down(gp, (*bp).code)) {
+                            (*ap).down = true;
+                            (*ap).axis = sp_clamp_f32((*ap).axis + (*bp).scale, -1.0 as f32, 1.0 as f32);
+                        }
+                    }
+                } else if (k == sp_bind_gamepad_axis()) {
+                    if ((*bp).pad_idx >= 0 && (*bp).pad_idx < 4) {
+                        let gp: *SpGamepadState = (((*sys).pads as i64) + (((*bp).pad_idx as i64) * gsz)) as *SpGamepadState;
+                        if ((*gp).connected) {
+                            mut av: f32 = 0.0 as f32;
+                            if ((*bp).code == 0) { av = (*gp).lx; }
+                            else if ((*bp).code == 1) { av = (*gp).ly; }
+                            else if ((*bp).code == 2) { av = (*gp).rx; }
+                            else if ((*bp).code == 3) { av = (*gp).ry; }
+                            if (sp_abs_f32(av) > sp_abs_f32((*ap).axis)) {
+                                (*ap).axis = sp_clamp_f32(av * (*bp).scale, -1.0 as f32, 1.0 as f32);
+                            }
+                            if (sp_abs_f32(av) > (0.5 as f32)) { (*ap).down = true; }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        // Emit SP_EV_INPUT_ACTION on state transitions
+        if (((*sys).event_bus as i64) != (0 as i64)) {
+            a = 0;
+            while (a < (*sys).action_cap) {
+                let ap: *SpInputActionState = (((*sys).actions as i64) + ((a as i64) * asz)) as *SpInputActionState;
+                if ((*ap).used && (*ap).down != (*ap).prev_down) {
+                    mut ev: SpEvent = sp_event_make(sp_ev_input_action(), 0, sp_entity_null(), sp_entity_null());
+                    ev.i_arg0 = a;
+                    if ((*ap).down) { ev.i_arg1 = 1; } else { ev.i_arg1 = 0; }
+                    ev.f_arg0 = (*ap).axis;
+                    sp_event_post_ptr((*sys).event_bus, ev);
+                }
+                a = a + 1;
+            }
+        }
+    }
+}
+
+fn sp_input_poll(sys: *SpInputSystem, win: SpWindow, canvas_handle: *void): void {
+    unsafe {
+        sp_raw_input_poll((*sys).raw, win, canvas_handle);
+        let gsz: i64 = sizeof(SpGamepadState) as i64;
+        mut p: i32 = 0;
+        while (p < 4) {
+            let gp: *SpGamepadState = (((*sys).pads as i64) + ((p as i64) * gsz)) as *SpGamepadState;
+            sp_gamepad_poll(gp, p);
+            p = p + 1;
+        }
+        sp_input_eval(sys);
+    }
+}
+
+fn sp_input_is_down(sys: *SpInputSystem, action_id: i32): bool {
+    unsafe {
+        if (action_id < 0 || action_id >= (*sys).action_cap) { return false; }
+        let ap: *SpInputActionState = (((*sys).actions as i64) + ((action_id as i64) * (sizeof(SpInputActionState) as i64))) as *SpInputActionState;
+        return (*ap).down;
+    }
+}
+
+fn sp_input_just_pressed(sys: *SpInputSystem, action_id: i32): bool {
+    unsafe {
+        if (action_id < 0 || action_id >= (*sys).action_cap) { return false; }
+        let ap: *SpInputActionState = (((*sys).actions as i64) + ((action_id as i64) * (sizeof(SpInputActionState) as i64))) as *SpInputActionState;
+        return (*ap).down && !(*ap).prev_down;
+    }
+}
+
+fn sp_input_just_released(sys: *SpInputSystem, action_id: i32): bool {
+    unsafe {
+        if (action_id < 0 || action_id >= (*sys).action_cap) { return false; }
+        let ap: *SpInputActionState = (((*sys).actions as i64) + ((action_id as i64) * (sizeof(SpInputActionState) as i64))) as *SpInputActionState;
+        return !(*ap).down && (*ap).prev_down;
+    }
+}
+
+fn sp_input_axis_value(sys: *SpInputSystem, action_id: i32): f32 {
+    unsafe {
+        if (action_id < 0 || action_id >= (*sys).action_cap) { return 0.0 as f32; }
+        let ap: *SpInputActionState = (((*sys).actions as i64) + ((action_id as i64) * (sizeof(SpInputActionState) as i64))) as *SpInputActionState;
+        return (*ap).axis;
+    }
+}
+
+// Binary profile serialization (.spinput)
+fn sp_input_save_profile(sys: *SpInputSystem, path: string): bool {
+    unsafe {
+        mut buf: SpByteBuf = sp_byte_buf_create(256 as i64);
+        let bsz: i64 = sizeof(SpInputBinding) as i64;
+        mut count: i32 = 0;
+        mut i: i32 = 0;
+        while (i < (*sys).bind_cap) {
+            let bp: *SpInputBinding = (((*sys).bindings as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            if ((*bp).used) { count = count + 1; }
+            i = i + 1;
+        }
+        // Magic "SPIN" + count
+        sp_byte_buf_append_u8(&buf, 83); sp_byte_buf_append_u8(&buf, 80);
+        sp_byte_buf_append_u8(&buf, 73); sp_byte_buf_append_u8(&buf, 78);
+        sp_byte_buf_append_u8(&buf, count & 255);
+        sp_byte_buf_append_u8(&buf, (count >> 8) & 255);
+
+        i = 0;
+        while (i < (*sys).bind_cap) {
+            let bp: *SpInputBinding = (((*sys).bindings as i64) + ((i as i64) * bsz)) as *SpInputBinding;
+            if ((*bp).used) {
+                sp_byte_buf_append_u8(&buf, (*bp).kind & 255);
+                sp_byte_buf_append_u8(&buf, (*bp).action_id & 255);
+                sp_byte_buf_append_u8(&buf, (*bp).code & 255);
+                sp_byte_buf_append_u8(&buf, ((*bp).code >> 8) & 255);
+                sp_byte_buf_append_u8(&buf, (*bp).pad_idx & 255);
+                mut neg: i32 = 0;
+                if ((*bp).scale < (0.0 as f32)) { neg = 1; }
+                sp_byte_buf_append_u8(&buf, neg);
+            }
+            i = i + 1;
+        }
+        let ok: bool = sp_byte_buf_write_file(&buf, path);
+        sp_byte_buf_destroy(buf);
+        return ok;
+    }
+}
+
+fn sp_input_load_profile(sys: *SpInputSystem, path: string): bool {
+    mut buf: SpByteBuf = sp_byte_buf_from_file(path);
+    if (buf.len < (6 as i64)) {
+        sp_byte_buf_destroy(buf);
+        return false;
+    }
+    mut r: SpByteReader = sp_byte_reader_make(&buf);
+    if (sp_br_u8(&r) != 83 || sp_br_u8(&r) != 80 || sp_br_u8(&r) != 73 || sp_br_u8(&r) != 78) {
+        sp_byte_buf_destroy(buf);
+        return false;
+    }
+    let cnt: i32 = sp_br_u16_le(&r);
+    mut i: i32 = 0;
+    while (i < cnt && sp_br_remaining(&r) >= (6 as i64)) {
+        let kind: i32 = sp_br_u8(&r);
+        let aid: i32 = sp_br_u8(&r);
+        let code: i32 = sp_br_u16_le(&r);
+        let pad: i32 = sp_br_u8(&r);
+        let neg: i32 = sp_br_u8(&r);
+        mut sc: f32 = 1.0 as f32;
+        if (neg != 0) { sc = -1.0 as f32; }
+        mut b = SpInputBinding { used: true, kind: kind, action_id: aid, code: code, pad_idx: pad, scale: sc };
+        sp_input_add_binding(sys, &b);
+        i = i + 1;
+    }
+    sp_byte_buf_destroy(buf);
+    return true;
+}

@@ -1,0 +1,142 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Physics Joint Creation & Management API
+// Distance, Revolute (Hinge), Spring (Hooke + Damping), and Fixed (Weld) joints.
+// ============================================================================
+
+import "world.sph";
+
+struct SpJointDesc {
+    kind: i32,
+    body_a: SpBodyId,
+    body_b: SpBodyId,
+    local_ax: f32,
+    local_ay: f32,
+    local_bx: f32,
+    local_by: f32,
+    rest_length: f32,
+    stiffness: f32,
+    damping: f32,
+    ref_angle: f32,
+    collide_connected: bool,
+}
+
+fn sp_joint_desc_distance(a: SpBodyId, b: SpBodyId, rest_len: f32): SpJointDesc {
+    return SpJointDesc {
+        kind: sp_joint_distance(),
+        body_a: a,
+        body_b: b,
+        local_ax: 0.0 as f32, local_ay: 0.0 as f32,
+        local_bx: 0.0 as f32, local_by: 0.0 as f32,
+        rest_length: rest_len,
+        stiffness: 0.0 as f32,
+        damping: 0.0 as f32,
+        ref_angle: 0.0 as f32,
+        collide_connected: true,
+    };
+}
+
+fn sp_joint_desc_revolute(a: SpBodyId, b: SpBodyId, anchor_a: SpVec2, anchor_b: SpVec2): SpJointDesc {
+    return SpJointDesc {
+        kind: sp_joint_revolute(),
+        body_a: a,
+        body_b: b,
+        local_ax: anchor_a.x, local_ay: anchor_a.y,
+        local_bx: anchor_b.x, local_by: anchor_b.y,
+        rest_length: 0.0 as f32,
+        stiffness: 0.0 as f32,
+        damping: 0.0 as f32,
+        ref_angle: 0.0 as f32,
+        collide_connected: false,
+    };
+}
+
+fn sp_joint_desc_spring(a: SpBodyId, b: SpBodyId, rest_len: f32, stiffness: f32, damping: f32): SpJointDesc {
+    return SpJointDesc {
+        kind: sp_joint_spring(),
+        body_a: a,
+        body_b: b,
+        local_ax: 0.0 as f32, local_ay: 0.0 as f32,
+        local_bx: 0.0 as f32, local_by: 0.0 as f32,
+        rest_length: rest_len,
+        stiffness: stiffness,
+        damping: damping,
+        ref_angle: 0.0 as f32,
+        collide_connected: true,
+    };
+}
+
+fn sp_joint_desc_fixed(a: SpBodyId, b: SpBodyId, ref_angle: f32): SpJointDesc {
+    return SpJointDesc {
+        kind: sp_joint_fixed(),
+        body_a: a,
+        body_b: b,
+        local_ax: 0.0 as f32, local_ay: 0.0 as f32,
+        local_bx: 0.0 as f32, local_by: 0.0 as f32,
+        rest_length: 0.0 as f32,
+        stiffness: 0.0 as f32,
+        damping: 0.0 as f32,
+        ref_angle: ref_angle,
+        collide_connected: false,
+    };
+}
+
+fn sp_phys_create_joint(w: *SpPhysicsWorld, desc: *SpJointDesc): SpJointId {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (desc as i64) == (0 as i64)) {
+            return sp_joint_id_null();
+        }
+        let ba: *SpRigidBody2D = sp_phys_get_body(w, (*desc).body_a);
+        let bb: *SpRigidBody2D = sp_phys_get_body(w, (*desc).body_b);
+        if ((ba as i64) == (0 as i64) || (bb as i64) == (0 as i64)) {
+            return sp_joint_id_null();
+        }
+
+        let jsz: i64 = sizeof(SpJointSlot) as i64;
+        mut i: i32 = 0;
+        while (i < (*w).joint_cap) {
+            let jp: *SpJointSlot = (((*w).joints as i64) + ((i as i64) * jsz)) as *SpJointSlot;
+            if (!(*jp).used) {
+                (*jp).used = true;
+                (*jp).kind = (*desc).kind;
+                (*jp).body_a_idx = (*desc).body_a.index;
+                (*jp).body_a_gen = (*desc).body_a.generation;
+                (*jp).body_b_idx = (*desc).body_b.index;
+                (*jp).body_b_gen = (*desc).body_b.generation;
+                (*jp).local_ax = (*desc).local_ax;
+                (*jp).local_ay = (*desc).local_ay;
+                (*jp).local_bx = (*desc).local_bx;
+                (*jp).local_by = (*desc).local_by;
+                (*jp).rest_length = (*desc).rest_length;
+                (*jp).stiffness = (*desc).stiffness;
+                (*jp).damping = (*desc).damping;
+                (*jp).ref_angle = (*desc).ref_angle;
+                (*jp).collide_connected = (*desc).collide_connected;
+                (*w).joint_count = (*w).joint_count + 1;
+                return SpJointId { index: (*jp).index, generation: (*jp).generation };
+            }
+            i = i + 1;
+        }
+    }
+    return sp_joint_id_null();
+}
+
+fn sp_phys_destroy_joint(w: *SpPhysicsWorld, id: SpJointId): bool {
+    unsafe {
+        if ((w as i64) == (0 as i64) || id.index < 0 || id.index >= (*w).joint_cap) {
+            return false;
+        }
+        let jsz: i64 = sizeof(SpJointSlot) as i64;
+        let jp: *SpJointSlot = (((*w).joints as i64) + ((id.index as i64) * jsz)) as *SpJointSlot;
+        if (!(*jp).used || (*jp).generation != id.generation) {
+            return false;
+        }
+        (*jp).used = false;
+        (*jp).kind = sp_joint_none();
+        (*jp).generation = (*jp).generation + 1;
+        (*w).joint_count = (*w).joint_count - 1;
+        return true;
+    }
+}
+

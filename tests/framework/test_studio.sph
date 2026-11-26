@@ -1,0 +1,165 @@
+<?php
+
+// ============================================================================
+// Phase 9 Test: SantientPHP Game Studio (v0.6.0)
+// Tests: Project Manager (create/validate/build-cmd), Scene Editor (pan/zoom,
+// grid snap, gizmo drag + Ctrl+Z Undo & Ctrl+Y Redo, reparent, .spscene IO),
+// Inspector, Asset Browser filter, Tilemap + Anim Timeline Editors, Playtest
+// Play/Pause/Step/Restart + debug overlays + log stream, UI shell, 0 leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+import "../../studio/studio_app.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    // 1. Project Manager: Create, Generate, Validate, Build Command
+    let proj: *SpStudioProject = sp_studio_project_create("DemoProj", "bin/tests", sp_tpl_platformer());
+    let toml_p: string = "bin/tests/studio_test_sph.toml";
+    let main_p: string = "bin/tests/studio_test_main.sph";
+    assert_true(sp_studio_project_generate(proj, toml_p, main_p), "FAIL: studio project generate", fails);
+    assert_true(sp_studio_project_validate(proj, toml_p, main_p), "FAIL: studio project validate", fails);
+    mut cmd_buf: SpFmtBuf = sp_fmt_create(256 as i64);
+    sp_studio_project_build_cmd(main_p, "bin/tests/demo_out.exe", cmd_buf);
+    assert_true(cmd_buf.len > 10, "FAIL: studio build cmd", fails);
+    sp_fmt_destroy(cmd_buf);
+    sph_file_delete(toml_p);
+    sph_file_delete(main_p);
+    sp_studio_project_destroy(proj);
+
+    // 2. Scene Editor: Pan/Zoom, Grid Snap, Gizmo Drag, Undo (Ctrl+Z) & Redo (Ctrl+Y), Reparent, .spscene IO
+    mut ecs: SpEcsWorld = sp_ecs_create(32);
+    let e_par: SpEntityId = sp_ecs_create_entity(ecs, "Parent");
+    let e_ch: SpEntityId = sp_ecs_create_entity(ecs, "Child");
+    sp_ecs_add_transform(ecs, e_par, sp_transform_comp_default());
+    sp_ecs_add_transform(ecs, e_ch, sp_transform_comp_default());
+
+    let ed: *SpStudioEditor = sp_studio_editor_create();
+    sp_studio_pan(ed, 20.0 as f32, 10.0 as f32);
+    sp_studio_zoom(ed, 0.5 as f32);
+    unsafe {
+        assert_true(sp_approx_eq((*ed).cam_zoom, 1.5 as f32, 0.01 as f32), "FAIL: studio zoom", fails);
+    }
+
+    sp_studio_select_entity(ed, e_ch);
+    assert_true(sp_studio_begin_gizmo_drag(ed, &ecs, 0.0 as f32, 0.0 as f32), "FAIL: studio begin drag", fails);
+    sp_studio_update_gizmo_drag(ed, &ecs, 34.0 as f32, 18.0 as f32); // snaps to (32, 16)
+    sp_studio_end_gizmo_drag(ed, &ecs);
+
+    unsafe {
+        let tp: *SpTransformComp = sp_ecs_get_transform(ecs, e_ch);
+        assert_true(sp_approx_eq((*tp).local_x, 32.0 as f32, 0.1 as f32), "FAIL: studio snap X", fails);
+        assert_true(sp_cmd_undo((*ed).cmd_stack, &ecs, 0 as *SpTilemap), "FAIL: studio undo", fails);
+        assert_true(sp_approx_eq((*tp).local_x, 0.0 as f32, 0.1 as f32), "FAIL: studio undo pos", fails);
+        assert_true(sp_cmd_redo((*ed).cmd_stack, &ecs, 0 as *SpTilemap), "FAIL: studio redo", fails);
+        assert_true(sp_approx_eq((*tp).local_x, 32.0 as f32, 0.1 as f32), "FAIL: studio redo pos", fails);
+    }
+
+    assert_true(sp_studio_reparent(&ecs, e_ch, e_par), "FAIL: studio reparent", fails);
+    let scn_p: string = "bin/tests/studio_test.spscene";
+    assert_true(sp_studio_save_scene(&ecs, "StudioTestScene", scn_p), "FAIL: studio save scene", fails);
+    mut ecs2: SpEcsWorld = sp_ecs_create(32);
+    mut loaded_name: SpFmtBuf = sp_fmt_create(128 as i64);
+    assert_true(sp_studio_load_scene(&ecs2, scn_p, loaded_name), "FAIL: studio load scene", fails);
+    sp_fmt_destroy(loaded_name);
+    sp_ecs_destroy(ecs2);
+    sph_file_delete(scn_p);
+
+    // 3. Inspector + Asset Browser
+    unsafe {
+        assert_true(sp_studio_inspect_set_pos(&ecs, (*ed).cmd_stack, e_ch, 64.0 as f32, 48.0 as f32), "FAIL: inspector set pos", fails);
+    }
+    let ab: *SpStudioAssetBrowser = sp_ab_create(16);
+    sp_ab_add_asset(ab, sp_ab_kind_texture(), "player_idle.png", "assets/player.png", 32, 32);
+    sp_ab_add_asset(ab, sp_ab_kind_audio(), "jump_sfx.wav", "assets/jump.wav", 0, 0);
+    sp_ab_set_filter(ab, sp_ab_kind_texture(), "PLAYER");
+    assert_true(sp_ab_count_matching(ab) == 1, "FAIL: asset browser filter", fails);
+    sp_ab_destroy(ab);
+
+    // 4. Tilemap Editor (Undo & Redo) + Animation Timeline Editor
+    mut tm: SpTilemap = sp_tilemap_create(8, 8, 16, 16, 1, 4);
+    mut ted: SpStudioTileEditor = sp_studio_tile_ed_default();
+    ted.brush_tile = 5;
+    unsafe {
+        assert_true(sp_studio_tile_paint(&ted, &tm, (*ed).cmd_stack, 2, 3), "FAIL: tile paint", fails);
+        assert_true(sp_tilemap_get(&tm, sp_tmap_layer_bg(), 2, 3) == 5, "FAIL: tile get", fails);
+        assert_true(sp_cmd_undo((*ed).cmd_stack, &ecs, &tm), "FAIL: tile undo", fails);
+        assert_true(sp_tilemap_get(&tm, sp_tmap_layer_bg(), 2, 3) == 0, "FAIL: tile undo val", fails);
+        assert_true(sp_cmd_redo((*ed).cmd_stack, &ecs, &tm), "FAIL: tile redo", fails);
+        assert_true(sp_tilemap_get(&tm, sp_tmap_layer_bg(), 2, 3) == 5, "FAIL: tile redo val", fails);
+    }
+    sp_tilemap_destroy(tm);
+    sp_studio_editor_destroy(ed);
+
+    mut actrl: SpAnimController = sp_anim_ctrl_create(4, 4, 4);
+    sp_anim_ctrl_add_clip(&actrl, 0, sp_anim_loop_repeat(), 0);
+    mut aed: SpStudioAnimEditor = sp_studio_anim_ed_default();
+    assert_true(sp_studio_anim_add_frame(&aed, &actrl, 0, 0, 16, 16, 0.1 as f32), "FAIL: anim ed add frame", fails);
+    sp_studio_anim_set_event(&aed, &actrl, 0, 42);
+    sp_anim_ctrl_add_state(&actrl, 0, 0, 1.0 as f32);
+    sp_anim_ctrl_enter_state(&actrl, 0, 0.0 as f32);
+    aed.playing = true;
+    sp_studio_anim_scrub(&aed, &actrl, 0.15 as f32);
+    sp_anim_ctrl_destroy(actrl);
+    sp_ecs_destroy(ecs);
+
+    // 5. Studio App Shell + Playtest Debugger + Debug Overlays + Headless Render
+    let app: *SpStudioApp = sp_studio_app_create(1280.0 as f32, 720.0 as f32);
+    unsafe {
+        sp_studio_play_start((*app).play);
+        assert_true(sp_studio_should_tick_sim((*app).play), "FAIL: playtest running", fails);
+        sp_studio_play_pause((*app).play);
+        assert_true(!sp_studio_should_tick_sim((*app).play), "FAIL: playtest paused", fails);
+        sp_studio_play_step((*app).play);
+        assert_true(sp_studio_should_tick_sim((*app).play), "FAIL: playtest step", fails);
+        assert_true(!sp_studio_should_tick_sim((*app).play), "FAIL: playtest step consumed", fails);
+        sp_studio_play_restart((*app).play);
+        assert_true(sp_studio_should_tick_sim((*app).play), "FAIL: playtest restart", fails);
+        (*(*app).play).show_nav_grid = true;
+    }
+
+    mut pw: SpPhysicsWorld = sp_phys_world_create(0.0 as f32, 0.0 as f32, 8);
+    mut nav: SpNavGrid = sp_nav_grid_create(4, 4, 16.0 as f32);
+    sp_nav_set_cost(&nav, 1, 1, 0);
+
+    mut cvs: SpCanvas = sp_canvas_create_offscreen(1280, 720);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(8);
+    mut cback = new SpCanvasBackend();
+    cback.state = sp_canvas_state_create(&cvs, &tmgr, 1280, 720);
+    cback.begin_frame(-14802904);
+    sp_studio_app_render(app, cback, &pw, &nav);
+    cback.end_frame();
+    mut rstats: SpRenderStats = sp_render_stats_zero(sp_backend_kind_software());
+    cback.get_stats(&rstats);
+    assert_true(rstats.quads_submitted >= 6, "FAIL: studio render quads", fails);
+
+    sp_canvas_state_destroy(cback.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_nav_grid_destroy(nav);
+    sp_phys_world_destroy(pw);
+    sp_studio_app_destroy(app);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_studio!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_studio (project, scene/undo/redo, inspector, assets, tile/anim, playtest, render, zero leaks)");
+    return 0;
+}

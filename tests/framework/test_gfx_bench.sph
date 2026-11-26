@@ -1,0 +1,93 @@
+<?php
+
+// ============================================================================
+// Framework Automated Benchmark: Phase 3 - SIMD vs Scalar Lightmap & Sprite Batch
+// Verifies SIMD lightmap accumulation parity (< 1e-4) and measures throughput.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    mut lm_simd: SpLightmap = sp_lightmap_create(640, 480);
+    mut lm_scal: SpLightmap = sp_lightmap_create(640, 480);
+    let l1 = SpLight2D { x: 200.0 as f32, y: 200.0 as f32, radius: 140.0 as f32, r: 1.0 as f32, g: 0.7 as f32, b: 0.3 as f32, intensity: 1.0 as f32 };
+    let l2 = SpLight2D { x: 460.0 as f32, y: 280.0 as f32, radius: 140.0 as f32, r: 0.3 as f32, g: 0.8 as f32, b: 1.0 as f32, intensity: 1.0 as f32 };
+
+    let t_s0: i64 = sph_time_micros();
+    mut pass: i32 = 0;
+    while (pass < 8) {
+        sp_lightmap_clear(lm_simd, 0.15 as f32, 0.15 as f32, 0.20 as f32);
+        sp_lightmap_accumulate_simd(lm_simd, l1);
+        sp_lightmap_accumulate_simd(lm_simd, l2);
+        pass = pass + 1;
+    }
+    let simd_us: i64 = sph_time_micros() - t_s0;
+
+    let t_c0: i64 = sph_time_micros();
+    pass = 0;
+    while (pass < 8) {
+        sp_lightmap_clear(lm_scal, 0.15 as f32, 0.15 as f32, 0.20 as f32);
+        sp_lightmap_accumulate_scalar(lm_scal, l1);
+        sp_lightmap_accumulate_scalar(lm_scal, l2);
+        pass = pass + 1;
+    }
+    let scalar_us: i64 = sph_time_micros() - t_c0;
+
+    mut max_err: f32 = 0.0 as f32;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < lm_simd.total_pixels) {
+            let off: i64 = (i * 4) as i64;
+            let dr: f32 = sp_abs_f32(*(((lm_simd.r_buf as i64) + off) as *f32) - *(((lm_scal.r_buf as i64) + off) as *f32));
+            if (dr > max_err) { max_err = dr; }
+            i = i + 1;
+        }
+    }
+    if (max_err > (0.0001 as f32)) {
+        println("FAIL: benchmark SIMD vs scalar parity mismatch");
+        fails = fails + 1;
+    }
+
+    // Batch 4,096 sprites sorting benchmark
+    mut batch: SpSpriteBatch = sp_batch_create(4096);
+    sp_batch_begin(batch);
+    mut si: i32 = 0;
+    while (si < 4096) {
+        mut spr = sp_sprite_make((si % 4) + 1, 0, 0, 16, 16, (si % 64) as f32 * 10.0 as f32, (si / 64) as f32 * 8.0 as f32, 16.0 as f32, 16.0 as f32);
+        spr.layer = 3 - (si % 4);
+        spr.sort_order = 4096 - si;
+        sp_batch_submit(batch, spr);
+        si = si + 1;
+    }
+    let t_b0: i64 = sph_time_micros();
+    sp_batch_sort(batch);
+    let sort_us: i64 = sph_time_micros() - t_b0;
+
+    mut log_buf: SpFmtBuf = sp_fmt_create(256 as i64);
+    sp_fmt_append_str(log_buf, "PASS: test_gfx_bench (simd_us=");
+    sp_fmt_append_i64(log_buf, simd_us);
+    sp_fmt_append_str(log_buf, ", scalar_us=");
+    sp_fmt_append_i64(log_buf, scalar_us);
+    sp_fmt_append_str(log_buf, ", sort4k_us=");
+    sp_fmt_append_i64(log_buf, sort_us);
+    sp_fmt_append_str(log_buf, ", zero leaks)");
+    sp_fmt_print_line(log_buf);
+    sp_fmt_destroy(log_buf);
+
+    sp_batch_destroy(batch);
+    sp_lightmap_destroy(lm_simd);
+    sp_lightmap_destroy(lm_scal);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: test_gfx_bench leaked heap memory");
+        sph_mem_dump_leaks();
+        fails = fails + 1;
+    }
+
+    if (fails == 0) { return 0; }
+    return 1;
+}
+

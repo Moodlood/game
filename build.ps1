@@ -5,7 +5,10 @@ param (
     [switch]$CheckOnly,
     [switch]$Clean,
     [switch]$Release,
-    [switch]$DebugMode
+    [switch]$DebugMode,
+    [switch]$Test,
+    [string]$Target = "games/bigfoot/main.sph",
+    [string]$OptLevel = "-O0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,11 +52,17 @@ if ($Clean) {
     Remove-Item "bin\game.exe" -Force -ErrorAction SilentlyContinue
     Remove-Item "*.s", "*.exe", "*.o", "*.res" -Force -ErrorAction SilentlyContinue
     Write-Host "[OK] Clean complete." -ForegroundColor Green
-    if (-not $Run -and -not $CheckOnly) { exit 0 }
+    if (-not $Run -and -not $CheckOnly -and -not $Test) { exit 0 }
 }
 
-Write-Host "[1/2] Checking syntax and semantics..." -ForegroundColor Cyan
-& $sphcPath check src/main.sph
+if ($Test) {
+    Write-Host "[TEST] Running automated framework test suite..." -ForegroundColor Cyan
+    & "$PSScriptRoot\scripts\run_tests.ps1" -SphcPath $sphcPath
+    exit $LASTEXITCODE
+}
+
+Write-Host "[1/2] Checking syntax and semantics ($Target)..." -ForegroundColor Cyan
+& $sphcPath check $Target
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Semantic check failed." -ForegroundColor Red
     exit $LASTEXITCODE
@@ -66,10 +75,12 @@ if (-not (Test-Path "bin")) {
     New-Item -ItemType Directory -Path "bin" | Out-Null
 }
 
-$opt = if ($Release) { "-O3" } elseif ($DebugMode) { "-O0" } else { "-O2" }
-Write-Host "[2/2] Compiling game engine binary ($opt --gui)..." -ForegroundColor Cyan
+# sphc v0.2.2 optimizer passes (-O1..-O3) exhibit Mem2Reg/DSE miscompilation on
+# nested-if loop variables & value structs; default safely to -O0 unless overridden.
+$opt = if ($DebugMode) { "-O0" } elseif ($PSBoundParameters.ContainsKey("OptLevel")) { $OptLevel } else { "-O0" }
+Write-Host "[2/2] Compiling game engine binary ($Target, $opt --gui)..." -ForegroundColor Cyan
 
-& $sphcPath build src/main.sph --gui $opt -o bin/game.exe
+& $sphcPath build $Target --gui $opt -o bin/game.exe
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Build failed." -ForegroundColor Red
     exit $LASTEXITCODE

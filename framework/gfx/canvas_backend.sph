@@ -1,0 +1,434 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Software Canvas SpRenderBackend
+// State lives in heap-allocated SpCanvasBackendState (flat scalars/pointers)
+// so SpCanvasBackend works safely through SpRenderBackend interface vtables.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/geom.sph";
+import "../math/color.sph";
+import "canvas.sph";
+import "texture.sph";
+import "texture_manager.sph";
+import "camera.sph";
+import "backend.sph";
+
+struct SpCanvasBackendState {
+    canvas: *SpCanvas,
+    tex_mgr: *SpTextureManager,
+    cam: *SpCamera2D,
+    vp_x: i32,
+    vp_y: i32,
+    vp_w: i32,
+    vp_h: i32,
+    draw_calls: i32,
+    batch_flushes: i32,
+    sprites_submitted: i32,
+    quads_submitted: i32,
+    lines_submitted: i32,
+    circles_submitted: i32,
+    culled_sprites: i32,
+    last_tex_id: i32,
+    last_blend: i32,
+    batch_open: bool,
+}
+
+fn sp_canvas_state_create(canvas: *SpCanvas, tex_mgr: *SpTextureManager, w: i32, h: i32): *SpCanvasBackendState {
+    unsafe {
+        let st: *SpCanvasBackendState = sph_alloc(sizeof(SpCanvasBackendState) as i64) as *SpCanvasBackendState;
+        let cp: *SpCamera2D = sph_alloc(sizeof(SpCamera2D) as i64) as *SpCamera2D;
+        let def_cam: SpCamera2D = sp_camera_create(0, 0, w, h);
+        memcpy(cp as *void, (&def_cam) as *void, sizeof(SpCamera2D) as i64);
+
+        (*st).canvas = canvas;
+        (*st).tex_mgr = tex_mgr;
+        (*st).cam = cp;
+        (*st).vp_x = 0;
+        (*st).vp_y = 0;
+        (*st).vp_w = w;
+        (*st).vp_h = h;
+        (*st).draw_calls = 0;
+        (*st).batch_flushes = 0;
+        (*st).sprites_submitted = 0;
+        (*st).quads_submitted = 0;
+        (*st).lines_submitted = 0;
+        (*st).circles_submitted = 0;
+        (*st).culled_sprites = 0;
+        (*st).last_tex_id = -1;
+        (*st).last_blend = -1;
+        (*st).batch_open = false;
+        return st;
+    }
+}
+
+fn sp_canvas_state_destroy(st: *SpCanvasBackendState): void {
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        if (((*st).cam as i64) != (0 as i64)) {
+            sph_free((*st).cam as *void);
+            (*st).cam = 0 as *SpCamera2D;
+        }
+        sph_free(st as *void);
+    }
+}
+
+fn sp_canvas_state_flush(st: *SpCanvasBackendState): void {
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        if ((*st).batch_open) {
+            (*st).batch_flushes = (*st).batch_flushes + 1;
+            (*st).batch_open = false;
+            (*st).last_tex_id = -1;
+            (*st).last_blend = -1;
+        }
+    }
+}
+
+fn sp_canvas_state_begin_frame(st: *SpCanvasBackendState, clear_color: i32): void {
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        (*st).draw_calls = 0;
+        (*st).batch_flushes = 0;
+        (*st).sprites_submitted = 0;
+        (*st).quads_submitted = 0;
+        (*st).lines_submitted = 0;
+        (*st).circles_submitted = 0;
+        (*st).culled_sprites = 0;
+        (*st).last_tex_id = -1;
+        (*st).last_blend = -1;
+        (*st).batch_open = false;
+
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid) { return; }
+        sp_canvas_clear(c, clear_color);
+    }
+}
+
+fn sp_canvas_state_end_frame(st: *SpCanvasBackendState): void {
+    sp_canvas_state_flush(st);
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (c.is_valid) {
+            sp_canvas_present(c);
+        }
+    }
+}
+
+fn sp_canvas_state_set_viewport(st: *SpCanvasBackendState, rect: *SpRecti): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (rect as i64) == (0 as i64)) { return; }
+        (*st).vp_x = (*rect).x;
+        (*st).vp_y = (*rect).y;
+        (*st).vp_w = (*rect).w;
+        (*st).vp_h = (*rect).h;
+        if (((*st).cam as i64) != (0 as i64)) {
+            (*(*st).cam).viewport_x = (*rect).x;
+            (*(*st).cam).viewport_y = (*rect).y;
+            if ((*rect).w > 0) { (*(*st).cam).viewport_w = (*rect).w; }
+            if ((*rect).h > 0) { (*(*st).cam).viewport_h = (*rect).h; }
+        }
+    }
+}
+
+fn sp_canvas_state_set_camera(st: *SpCanvasBackendState, cam: *SpCamera2D): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cam as i64) == (0 as i64)) { return; }
+        if (((*st).cam as i64) != (0 as i64)) {
+            memcpy((*st).cam as *void, cam as *void, sizeof(SpCamera2D) as i64);
+        }
+        (*st).vp_x = (*cam).viewport_x;
+        (*st).vp_y = (*cam).viewport_y;
+        (*st).vp_w = (*cam).viewport_w;
+        (*st).vp_h = (*cam).viewport_h;
+    }
+}
+
+fn sp_canvas_state_read_cam(st: *SpCanvasBackendState): SpCamera2D {
+    mut out: SpCamera2D = sp_camera_create(0, 0, 1, 1);
+    unsafe {
+        if ((st as i64) != (0 as i64) && (((*st).cam as i64) != (0 as i64))) {
+            sp_camera_copy_ptr(out, (*st).cam);
+        }
+    }
+    return out;
+}
+
+fn sp_canvas_state_draw_quad(st: *SpCanvasBackendState, cmd: *SpRenderQuadCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid) { return; }
+
+        sp_canvas_state_flush(st);
+        (*st).quads_submitted = (*st).quads_submitted + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+
+        mut sx: f32 = (*cmd).x;
+        mut sy: f32 = (*cmd).y;
+        mut sw: f32 = (*cmd).w;
+        mut sh: f32 = (*cmd).h;
+        mut rot: f32 = (*cmd).rotation;
+
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_canvas_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, sx, sy);
+            sx = p.x;
+            sy = p.y;
+            sw = sw * cam.zoom;
+            sh = sh * cam.zoom;
+            rot = rot - sp_camera_effective_rot(cam);
+        }
+
+        if ((*cmd).filled && sp_abs_f32(rot) < (0.0001 as f32)) {
+            let ix: i32 = (sx - (*cmd).pivot_x * sw) as i32;
+            let iy: i32 = (sy - (*cmd).pivot_y * sh) as i32;
+            let iw: i32 = sw as i32;
+            let ih: i32 = sh as i32;
+
+            mut x0: i32 = ix; if (x0 < (*st).vp_x) { x0 = (*st).vp_x; }
+            mut y0: i32 = iy; if (y0 < (*st).vp_y) { y0 = (*st).vp_y; }
+            mut x1: i32 = ix + iw; if (x1 > ((*st).vp_x + (*st).vp_w)) { x1 = (*st).vp_x + (*st).vp_w; }
+            mut y1: i32 = iy + ih; if (y1 > ((*st).vp_y + (*st).vp_h)) { y1 = (*st).vp_y + (*st).vp_h; }
+
+            if (x0 < x1 && y0 < y1) {
+                if ((*cmd).blend_mode == sp_blend_additive()) {
+                    mut py: i32 = y0;
+                    while (py < y1) {
+                        mut px: i32 = x0;
+                        while (px < x1) {
+                            sp_canvas_add_pixel(c, px, py, (*cmd).color);
+                            px = px + 1;
+                        }
+                        py = py + 1;
+                    }
+                } else {
+                    sp_canvas_fill_rect(c, x0, y0, x1 - x0, y1 - y0, (*cmd).color);
+                }
+            }
+            return;
+        }
+
+        if (!(*cmd).filled && sp_abs_f32(rot) < (0.0001 as f32)) {
+            let ix: i32 = (sx - (*cmd).pivot_x * sw) as i32;
+            let iy: i32 = (sy - (*cmd).pivot_y * sh) as i32;
+            sp_canvas_draw_rect(c, ix, iy, sw as i32, sh as i32, (*cmd).color);
+            return;
+        }
+
+        let cos_r: f32 = sp_cos(rot);
+        let sin_r: f32 = sp_sin(rot);
+        let lx0: f32 = -(*cmd).pivot_x * sw;
+        let ly0: f32 = -(*cmd).pivot_y * sh;
+        let lx1: f32 = lx0 + sw;
+        let ly1: f32 = ly0 + sh;
+        let x00: f32 = sx + lx0 * cos_r - ly0 * sin_r;
+        let y00: f32 = sy + lx0 * sin_r + ly0 * cos_r;
+        let x10: f32 = sx + lx1 * cos_r - ly0 * sin_r;
+        let y10: f32 = sy + lx1 * sin_r + ly0 * cos_r;
+        let x01: f32 = sx + lx0 * cos_r - ly1 * sin_r;
+        let y01: f32 = sy + lx0 * sin_r + ly1 * cos_r;
+        let x11: f32 = sx + lx1 * cos_r - ly1 * sin_r;
+        let y11: f32 = sy + lx1 * sin_r + ly1 * cos_r;
+
+        if (!(*cmd).filled) {
+            sp_canvas_draw_line(c, x00 as i32, y00 as i32, x10 as i32, y10 as i32, (*cmd).color);
+            sp_canvas_draw_line(c, x10 as i32, y10 as i32, x11 as i32, y11 as i32, (*cmd).color);
+            sp_canvas_draw_line(c, x11 as i32, y11 as i32, x01 as i32, y01 as i32, (*cmd).color);
+            sp_canvas_draw_line(c, x01 as i32, y01 as i32, x00 as i32, y00 as i32, (*cmd).color);
+            return;
+        }
+
+        mut min_x: i32 = sp_min_f32(sp_min_f32(x00, x10), sp_min_f32(x01, x11)) as i32;
+        mut max_x: i32 = (sp_max_f32(sp_max_f32(x00, x10), sp_max_f32(x01, x11)) + (1.0 as f32)) as i32;
+        mut min_y: i32 = sp_min_f32(sp_min_f32(y00, y10), sp_min_f32(y01, y11)) as i32;
+        mut max_y: i32 = (sp_max_f32(sp_max_f32(y00, y10), sp_max_f32(y01, y11)) + (1.0 as f32)) as i32;
+        if (min_x < (*st).vp_x) { min_x = (*st).vp_x; }
+        if (min_y < (*st).vp_y) { min_y = (*st).vp_y; }
+        if (max_x > ((*st).vp_x + (*st).vp_w)) { max_x = (*st).vp_x + (*st).vp_w; }
+        if (max_y > ((*st).vp_y + (*st).vp_h)) { max_y = (*st).vp_y + (*st).vp_h; }
+
+        let off_x: f32 = (*cmd).pivot_x * sw;
+        let off_y: f32 = (*cmd).pivot_y * sh;
+        mut py: i32 = min_y;
+        while (py < max_y) {
+            let dy: f32 = ((py as f32) + (0.5 as f32)) - sy;
+            mut px: i32 = min_x;
+            while (px < max_x) {
+                let dx: f32 = ((px as f32) + (0.5 as f32)) - sx;
+                let lx: f32 = (dx * cos_r + dy * sin_r) + off_x;
+                let ly: f32 = (-dx * sin_r + dy * cos_r) + off_y;
+                if (lx >= (0.0 as f32) && lx < sw && ly >= (0.0 as f32) && ly < sh) {
+                    if ((*cmd).blend_mode == sp_blend_additive()) {
+                        sp_canvas_add_pixel(c, px, py, (*cmd).color);
+                    } else {
+                        sp_canvas_blend_pixel(c, px, py, (*cmd).color);
+                    }
+                }
+                px = px + 1;
+            }
+            py = py + 1;
+        }
+    }
+}
+
+fn sp_canvas_state_draw_tex_quad(st: *SpCanvasBackendState, cmd: *SpRenderTexQuadCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid || ((*st).tex_mgr as i64) == (0 as i64)) { return; }
+
+        let tex: SpTexture = sp_tex_mgr_as_texture_p((*st).tex_mgr, (*cmd).texture_id);
+        if (tex.width <= 0 || tex.height <= 0) { return; }
+
+        if (!(*st).batch_open || (*st).last_tex_id != (*cmd).texture_id || (*st).last_blend != (*cmd).blend_mode) {
+            if ((*st).batch_open) {
+                (*st).batch_flushes = (*st).batch_flushes + 1;
+            }
+            (*st).draw_calls = (*st).draw_calls + 1;
+            (*st).last_tex_id = (*cmd).texture_id;
+            (*st).last_blend = (*cmd).blend_mode;
+            (*st).batch_open = true;
+        }
+        (*st).sprites_submitted = (*st).sprites_submitted + 1;
+
+        mut dx: f32 = (*cmd).dst_x;
+        mut dy: f32 = (*cmd).dst_y;
+        mut dw: f32 = (*cmd).dst_w;
+        mut dh: f32 = (*cmd).dst_h;
+        mut rot: f32 = (*cmd).rotation;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_canvas_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, dx, dy);
+            dx = p.x;
+            dy = p.y;
+            dw = dw * cam.zoom;
+            dh = dh * cam.zoom;
+            rot = rot - sp_camera_effective_rot(cam);
+        }
+
+        sp_sprite_blit_ex(
+            c, tex,
+            (*cmd).src_x, (*cmd).src_y, (*cmd).src_w, (*cmd).src_h,
+            dx, dy, dw, dh,
+            (*cmd).pivot_x, (*cmd).pivot_y, rot,
+            (*cmd).color, (*cmd).opacity,
+            (*cmd).flip_x, (*cmd).flip_y, (*cmd).blend_mode,
+            (*st).vp_x, (*st).vp_y, (*st).vp_w, (*st).vp_h
+        );
+    }
+}
+
+fn sp_canvas_state_draw_line(st: *SpCanvasBackendState, cmd: *SpRenderLineCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid) { return; }
+        sp_canvas_state_flush(st);
+        (*st).lines_submitted = (*st).lines_submitted + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+
+        mut x0: f32 = (*cmd).x0;
+        mut y0: f32 = (*cmd).y0;
+        mut x1: f32 = (*cmd).x1;
+        mut y1: f32 = (*cmd).y1;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_canvas_state_read_cam(st);
+            let p0: SpVec2 = sp_camera_world_to_screen(cam, x0, y0);
+            let p1: SpVec2 = sp_camera_world_to_screen(cam, x1, y1);
+            x0 = p0.x; y0 = p0.y;
+            x1 = p1.x; y1 = p1.y;
+        }
+        sp_canvas_draw_line(c, x0 as i32, y0 as i32, x1 as i32, y1 as i32, (*cmd).color);
+    }
+}
+
+fn sp_canvas_state_draw_circle(st: *SpCanvasBackendState, cmd: *SpRenderCircleCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid) { return; }
+        sp_canvas_state_flush(st);
+        (*st).circles_submitted = (*st).circles_submitted + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+
+        mut cx: f32 = (*cmd).cx;
+        mut cy: f32 = (*cmd).cy;
+        mut rad: f32 = (*cmd).radius;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_canvas_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, cx, cy);
+            cx = p.x;
+            cy = p.y;
+            rad = rad * cam.zoom;
+        }
+        if ((*cmd).filled) {
+            sp_canvas_fill_circle(c, cx as i32, cy as i32, rad as i32, (*cmd).color);
+        } else {
+            sp_canvas_draw_circle(c, cx as i32, cy as i32, rad as i32, (*cmd).color);
+        }
+    }
+}
+
+fn sp_canvas_state_draw_text(st: *SpCanvasBackendState, cmd: *SpRenderTextCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        let c: SpCanvas = sp_canvas_from_ptr((*st).canvas);
+        if (!c.is_valid) { return; }
+        sp_canvas_state_flush(st);
+        (*st).draw_calls = (*st).draw_calls + 1;
+
+        mut x: f32 = (*cmd).x;
+        mut y: f32 = (*cmd).y;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_canvas_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, x, y);
+            x = p.x; y = p.y;
+        }
+        sp_canvas_draw_text(c, x as i32, y as i32, (*cmd).text, (*cmd).color, (*cmd).scale);
+    }
+}
+
+fn sp_canvas_state_get_stats(st: *SpCanvasBackendState, out_stats: *SpRenderStats): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (out_stats as i64) == (0 as i64)) { return; }
+        (*out_stats).draw_calls = (*st).draw_calls;
+        (*out_stats).batch_flushes = (*st).batch_flushes;
+        (*out_stats).sprites_submitted = (*st).sprites_submitted;
+        (*out_stats).quads_submitted = (*st).quads_submitted;
+        (*out_stats).lines_submitted = (*st).lines_submitted;
+        (*out_stats).circles_submitted = (*st).circles_submitted;
+        (*out_stats).culled_sprites = (*st).culled_sprites;
+        (*out_stats).active_backend = sp_backend_kind_software();
+    }
+}
+
+class SpCanvasBackend implements SpRenderBackend {
+    state: *SpCanvasBackendState,
+
+    fn init(canvas: *SpCanvas, tex_mgr: *SpTextureManager, w: i32, h: i32): void {
+        this.state = sp_canvas_state_create(canvas, tex_mgr, w, h);
+    }
+    fn destroy(): void {
+        sp_canvas_state_destroy(this.state);
+        unsafe { this.state = 0 as *SpCanvasBackendState; }
+    }
+    fn begin_frame(clear_color: i32): void          { sp_canvas_state_begin_frame(this.state, clear_color); }
+    fn end_frame(): void                             { sp_canvas_state_end_frame(this.state); }
+    fn set_viewport(rect: *SpRecti): void            { sp_canvas_state_set_viewport(this.state, rect); }
+    fn set_camera(cam: *SpCamera2D): void            { sp_canvas_state_set_camera(this.state, cam); }
+    fn set_texture_manager(mgr: *SpTextureManager): void {
+        unsafe { if ((this.state as i64) != (0 as i64)) { (*this.state).tex_mgr = mgr; } }
+    }
+    fn draw_quad(cmd: *SpRenderQuadCmd): void        { sp_canvas_state_draw_quad(this.state, cmd); }
+    fn draw_textured_quad(cmd: *SpRenderTexQuadCmd): void { sp_canvas_state_draw_tex_quad(this.state, cmd); }
+    fn draw_line(cmd: *SpRenderLineCmd): void        { sp_canvas_state_draw_line(this.state, cmd); }
+    fn draw_circle(cmd: *SpRenderCircleCmd): void    { sp_canvas_state_draw_circle(this.state, cmd); }
+    fn draw_text(cmd: *SpRenderTextCmd): void        { sp_canvas_state_draw_text(this.state, cmd); }
+    fn flush_batches(): void                         { sp_canvas_state_flush(this.state); }
+    fn get_stats(out_stats: *SpRenderStats): void    { sp_canvas_state_get_stats(this.state, out_stats); }
+}

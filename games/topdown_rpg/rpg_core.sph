@@ -1,0 +1,349 @@
+<?php
+
+// ============================================================================
+// Independent Demo 2: Top-Down RPG (Strictly Public Framework APIs)
+// Features: 4-directional movement, NPC dialogue UI, inventory/quest state,
+// A* pathfinding companion/enemy, multi-map transitions, save/load slots.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn rpg_act_up(): i32       { return 0; }
+fn rpg_act_down(): i32     { return 1; }
+fn rpg_act_left(): i32     { return 2; }
+fn rpg_act_right(): i32    { return 3; }
+fn rpg_act_interact(): i32 { return 4; }
+
+struct SpRpgGame {
+    ecs: *SpEcsWorld,
+    player_idx: i32,
+    player_gen: i32,
+    tilemap: *SpTilemap,
+    nav: *SpNavGrid,
+    nav_path: *SpNavPath,
+    input: *SpInputSystem,
+    ui: *SpUiContext,
+    dlg_idx: i32,
+    dlg_gen: i32,
+
+    map_id: i32,
+    quest_stage: i32,
+    gold: i32,
+    potions: i32,
+    dialogue_open: bool,
+    player_x: f32,
+    player_y: f32,
+    enemy_x: f32,
+    enemy_y: f32,
+    enemy_hp: i32,
+    attack_flash: f32,
+}
+
+fn sp_rpg_setup_map(g: *SpRpgGame, map_id: i32): void {
+    unsafe {
+        (*g).map_id = map_id;
+        mut r: i32 = 0;
+        while (r < 15) {
+            mut c: i32 = 0;
+            while (c < 20) {
+                mut tile: i32 = 1;
+                mut cost: i32 = 1;
+                if (r <= 1 || r == 14 || c == 0 || c == 19) {
+                    tile = 2;
+                    cost = 0;
+                } else if (map_id == 0 && c == 10 && r >= 4 && r <= 10) {
+                    tile = 3;
+                    cost = 0;
+                } else if (map_id == 1 && r == 7 && c >= 5 && c <= 14) {
+                    tile = 4;
+                    cost = 0;
+                }
+                sp_tilemap_set((*g).tilemap, sp_tmap_layer_bg(), c, r, tile);
+                sp_nav_set_cost((*g).nav, c, r, cost);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        // Portal tile at (18, 7)
+        sp_tilemap_set((*g).tilemap, sp_tmap_layer_bg(), 18, 7, 5);
+        sp_nav_set_cost((*g).nav, 18, 7, 1);
+
+        (*g).player_x = 96.0 as f32;
+        (*g).player_y = 96.0 as f32;
+        (*g).enemy_x = 416.0 as f32;
+        (*g).enemy_y = 256.0 as f32;
+        (*g).enemy_hp = 3;
+    }
+}
+
+fn sp_rpg_create(): *SpRpgGame {
+    unsafe {
+        let g: *SpRpgGame = sph_alloc(sizeof(SpRpgGame) as i64) as *SpRpgGame;
+        memset(g as *void, 0, sizeof(SpRpgGame) as i64);
+
+        let ecs_p: *SpEcsWorld = sph_alloc(sizeof(SpEcsWorld) as i64) as *SpEcsWorld;
+        mut ecs_v: SpEcsWorld = sp_ecs_create(32);
+        let pl: SpEntityId = sp_ecs_create_entity(ecs_v, "Hero");
+        sp_ecs_add_transform(ecs_v, pl, sp_transform_comp_default());
+        memcpy(ecs_p as *void, (&ecs_v) as *void, sizeof(SpEcsWorld) as i64);
+        (*g).ecs = ecs_p;
+        (*g).player_idx = pl.index;
+        (*g).player_gen = pl.generation;
+
+        let tm_p: *SpTilemap = sph_alloc(sizeof(SpTilemap) as i64) as *SpTilemap;
+        mut tm_v: SpTilemap = sp_tilemap_create(20, 15, 32, 32, 0, 4);
+        memcpy(tm_p as *void, (&tm_v) as *void, sizeof(SpTilemap) as i64);
+        (*g).tilemap = tm_p;
+
+        let nav_p: *SpNavGrid = sph_alloc(sizeof(SpNavGrid) as i64) as *SpNavGrid;
+        mut nav_v: SpNavGrid = sp_nav_grid_create(20, 15, 32.0 as f32);
+        memcpy(nav_p as *void, (&nav_v) as *void, sizeof(SpNavGrid) as i64);
+        (*g).nav = nav_p;
+
+        let np_p: *SpNavPath = sph_alloc(sizeof(SpNavPath) as i64) as *SpNavPath;
+        mut np_v: SpNavPath = sp_nav_path_create(64);
+        memcpy(np_p as *void, (&np_v) as *void, sizeof(SpNavPath) as i64);
+        (*g).nav_path = np_p;
+
+        let inp_p: *SpInputSystem = sph_alloc(sizeof(SpInputSystem) as i64) as *SpInputSystem;
+        mut inp_v: SpInputSystem = sp_input_sys_create(8, 24);
+        memcpy(inp_p as *void, (&inp_v) as *void, sizeof(SpInputSystem) as i64);
+        (*g).input = inp_p;
+        sp_input_register_action((*g).input, rpg_act_up());
+        sp_input_register_action((*g).input, rpg_act_down());
+        sp_input_register_action((*g).input, rpg_act_left());
+        sp_input_register_action((*g).input, rpg_act_right());
+        sp_input_register_action((*g).input, rpg_act_interact());
+        sp_input_bind_key((*g).input, rpg_act_up(), sp_key_w(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_down(), sp_key_s(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_left(), sp_key_a(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_right(), sp_key_d(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_up(), sp_key_up(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_down(), sp_key_down(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_left(), sp_key_left(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_right(), sp_key_right(), 1.0 as f32);
+        sp_input_bind_key((*g).input, rpg_act_interact(), sp_key_e(), 1.0 as f32);
+
+        (*g).ui = sp_ui_ctx_create(32, 640.0 as f32, 480.0 as f32);
+        let root: SpUiId = sp_ui_root_id((*g).ui);
+        let dlg: SpUiId = sp_ui_create_widget((*g).ui, sp_ui_panel(), root);
+        let dp: *SpUiNode = sp_ui_get_node((*g).ui, dlg);
+        (*dp).anchor = sp_anchor_bc();
+        (*dp).y = -32.0 as f32;
+        (*dp).w = 520.0 as f32;
+        (*dp).h = 72.0 as f32;
+        (*dp).visible = false;
+        sp_ui_set_text((*g).ui, dlg, "ELDER: DEFEAT THE RED GOBLIN OR USE PORTAL!");
+        (*g).dlg_idx = dlg.index;
+        (*g).dlg_gen = dlg.generation;
+        sp_ui_layout_solve((*g).ui);
+
+        (*g).gold = 25;
+        (*g).potions = 2;
+        sp_rpg_setup_map(g, 0);
+        return g;
+    }
+}
+
+fn sp_rpg_destroy(g: *SpRpgGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        sp_ui_ctx_destroy((*g).ui);
+        mut inp_v: SpInputSystem = *((*g).input);
+        sp_input_sys_destroy(inp_v);
+        sph_free((*g).input as *void);
+
+        mut np_v: SpNavPath = *((*g).nav_path);
+        sp_nav_path_destroy(np_v);
+        sph_free((*g).nav_path as *void);
+
+        mut nav_v: SpNavGrid = *((*g).nav);
+        sp_nav_grid_destroy(nav_v);
+        sph_free((*g).nav as *void);
+
+        mut tm_v: SpTilemap = *((*g).tilemap);
+        sp_tilemap_destroy(tm_v);
+        sph_free((*g).tilemap as *void);
+
+        mut ecs_v: SpEcsWorld = *((*g).ecs);
+        sp_ecs_destroy(ecs_v);
+        sph_free((*g).ecs as *void);
+
+        sph_free(g as *void);
+    }
+}
+
+fn sp_rpg_interact_npc(g: *SpRpgGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        (*g).dialogue_open = !(*g).dialogue_open;
+        if ((*g).quest_stage == 0) {
+            (*g).quest_stage = 1;
+            (*g).potions = (*g).potions + 1;
+        }
+        let dlg_id = SpUiId { index: (*g).dlg_idx, generation: (*g).dlg_gen };
+        let dp: *SpUiNode = sp_ui_get_node((*g).ui, dlg_id);
+        if ((dp as i64) != (0 as i64)) {
+            (*dp).visible = (*g).dialogue_open;
+            if ((*g).quest_stage == 2) {
+                sp_ui_set_text((*g).ui, dlg_id, "ELDER: WELL DONE HERO! QUEST COMPLETE!");
+            }
+        }
+    }
+}
+
+fn sp_rpg_attack(g: *SpRpgGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        (*g).attack_flash = 0.15 as f32;
+        if ((*g).enemy_hp > 0) {
+            let dx: f32 = (*g).enemy_x - (*g).player_x;
+            let dy: f32 = (*g).enemy_y - (*g).player_y;
+            if ((dx * dx + dy * dy) <= (2500.0 as f32)) {
+                (*g).enemy_hp = (*g).enemy_hp - 1;
+                if ((*g).enemy_hp <= 0) {
+                    (*g).gold = (*g).gold + 50;
+                    (*g).quest_stage = 2;
+                }
+            }
+        }
+    }
+}
+
+fn sp_rpg_step(g: *SpRpgGame, dx: f32, dy: f32, dt: f32): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        if ((*g).attack_flash > (0.0 as f32)) { (*g).attack_flash = (*g).attack_flash - dt; }
+        let nx: f32 = (*g).player_x + dx * (140.0 as f32) * dt;
+        let ny: f32 = (*g).player_y + dy * (140.0 as f32) * dt;
+        let col: i32 = (nx / (32.0 as f32)) as i32;
+        let row: i32 = (ny / (32.0 as f32)) as i32;
+        if (sp_nav_get_cost((*g).nav, col, row) > 0) {
+            (*g).player_x = nx;
+            (*g).player_y = ny;
+        }
+        // Portal transition at (18, 7)
+        if (col == 18 && row == 7) {
+            if ((*g).map_id == 0) { sp_rpg_setup_map(g, 1); }
+            else { sp_rpg_setup_map(g, 0); }
+        }
+
+        let pid = SpEntityId { index: (*g).player_idx, generation: (*g).player_gen };
+        let ptp: *SpTransformComp = sp_ecs_get_transform(*((*g).ecs), pid);
+        if ((ptp as i64) != (0 as i64)) {
+            (*ptp).local_x = (*g).player_x;
+            (*ptp).local_y = (*g).player_y;
+        }
+
+        if ((*g).enemy_hp > 0) {
+            let ec: i32 = ((*g).enemy_x / (32.0 as f32)) as i32;
+            let er: i32 = ((*g).enemy_y / (32.0 as f32)) as i32;
+            let pc: i32 = ((*g).player_x / (32.0 as f32)) as i32;
+            let pr: i32 = ((*g).player_y / (32.0 as f32)) as i32;
+            mut q = SpNavQuery { sc: ec, sr: er, gc: pc, gr: pr };
+            let np: *SpNavPath = (*g).nav_path;
+            if (sp_nav_find_path((*g).nav, &q, np) && (*np).count > 1) {
+                let next_pt: *SpVec2 = (((*np).points as i64) + (sizeof(SpVec2) as i64)) as *SpVec2;
+                let vx: f32 = (*next_pt).x - (*g).enemy_x;
+                let vy: f32 = (*next_pt).y - (*g).enemy_y;
+                let dist: f32 = sp_sqrt(vx * vx + vy * vy);
+                if (dist > (1.0 as f32)) {
+                    (*g).enemy_x = (*g).enemy_x + (vx / dist) * (55.0 as f32) * dt;
+                    (*g).enemy_y = (*g).enemy_y + (vy / dist) * (55.0 as f32) * dt;
+                }
+            }
+        }
+    }
+}
+
+fn sp_rpg_save_slot(g: *SpRpgGame, path: string, tmp_path: string): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return false; }
+        mut doc: SpSaveDoc = sp_save_doc_create(16);
+        sp_save_set_i32(&doc, "map_id", (*g).map_id);
+        sp_save_set_i32(&doc, "quest", (*g).quest_stage);
+        sp_save_set_i32(&doc, "gold", (*g).gold);
+        sp_save_set_i32(&doc, "potions", (*g).potions);
+        let ok: bool = sp_save_write_atomic(&doc, path, tmp_path);
+        sp_save_doc_destroy(doc);
+        return ok;
+    }
+}
+
+fn sp_rpg_load_slot(g: *SpRpgGame, path: string): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return false; }
+        mut doc: SpSaveDoc = sp_save_doc_create(16);
+        let ok: bool = sp_save_load(&doc, path);
+        if (ok) {
+            let m: i32 = sp_save_get_i32(&doc, "map_id", 0);
+            sp_rpg_setup_map(g, m);
+            (*g).quest_stage = sp_save_get_i32(&doc, "quest", 0);
+            (*g).gold = sp_save_get_i32(&doc, "gold", 0);
+            (*g).potions = sp_save_get_i32(&doc, "potions", 0);
+        }
+        sp_save_doc_destroy(doc);
+        return ok;
+    }
+}
+
+fn sp_rpg_render(g: *SpRpgGame, backend: SpRenderBackend): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        mut r: i32 = 0;
+        while (r < 15) {
+            mut c: i32 = 0;
+            while (c < 20) {
+                let t: i32 = sp_tilemap_get((*g).tilemap, sp_tmap_layer_bg(), c, r);
+                mut col: i32 = sp_color_to_u32(sp_color(44, 110, 62, 255));
+                if (t == 2 || t == 3) { col = sp_color_to_u32(sp_color(75, 82, 95, 255)); }
+                else if (t == 4) { col = sp_color_to_u32(sp_color(95, 50, 50, 255)); }
+                else if (t == 5) { col = sp_color_to_u32(sp_color(90, 210, 180, 255)); }
+                let q = sp_quad_cmd((c as f32) * (32.0 as f32), (r as f32) * (32.0 as f32), 32.0 as f32, 32.0 as f32, col, true);
+                backend.draw_quad(&q);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+
+        // Elder NPC
+        let npc_q = sp_quad_cmd(150.0 as f32, 86.0 as f32, 20.0 as f32, 20.0 as f32, sp_color_to_u32(sp_color(240, 205, 80, 255)), true);
+        backend.draw_quad(&npc_q);
+        mut npc_t = SpRenderTextCmd { x: 146.0 as f32, y: 74.0 as f32, text: "ELDER", color: sp_col_yellow(), scale: 1, screen_space: true };
+        backend.draw_text(&npc_t);
+
+        // Hero + Attack Swing
+        if ((*g).attack_flash > (0.0 as f32)) {
+            let atk_q = sp_quad_cmd((*g).player_x - (22.0 as f32), (*g).player_y - (22.0 as f32), 44.0 as f32, 44.0 as f32, sp_color_to_u32(sp_color(255, 255, 160, 180)), false);
+            backend.draw_quad(&atk_q);
+        }
+        let hero_q = sp_quad_cmd((*g).player_x - (10.0 as f32), (*g).player_y - (10.0 as f32), 20.0 as f32, 20.0 as f32, sp_color_to_u32(sp_color(60, 170, 255, 255)), true);
+        backend.draw_quad(&hero_q);
+
+        // Goblin Enemy
+        if ((*g).enemy_hp > 0) {
+            let enemy_q = sp_quad_cmd((*g).enemy_x - (10.0 as f32), (*g).enemy_y - (10.0 as f32), 20.0 as f32, 20.0 as f32, sp_color_to_u32(sp_color(230, 65, 65, 255)), true);
+            backend.draw_quad(&enemy_q);
+        }
+
+        // Top HUD + Bottom Controls
+        let hud_bg = sp_quad_cmd(0.0 as f32, 0.0 as f32, 640.0 as f32, 28.0 as f32, sp_color_to_u32(sp_color(18, 22, 30, 230)), true);
+        backend.draw_quad(&hud_bg);
+        mut m_str: string = "MAP: OVERWORLD";
+        if ((*g).map_id != 0) { m_str = "MAP: DUNGEON"; }
+        mut mt = SpRenderTextCmd { x: 12.0 as f32, y: 10.0 as f32, text: m_str, color: sp_col_cyan(), scale: 1, screen_space: true };
+        backend.draw_text(&mt);
+        mut q_str: string = "QUEST: TALK TO ELDER [E]";
+        if ((*g).quest_stage == 1) { q_str = "QUEST: DEFEAT GOBLIN [SPACE]"; }
+        else if ((*g).quest_stage >= 2) { q_str = "QUEST: COMPLETE! +50 GOLD"; }
+        mut qt = SpRenderTextCmd { x: 160.0 as f32, y: 10.0 as f32, text: q_str, color: sp_col_yellow(), scale: 1, screen_space: true };
+        backend.draw_text(&qt);
+
+        let bot_bg = sp_quad_cmd(0.0 as f32, 456.0 as f32, 640.0 as f32, 24.0 as f32, sp_color_to_u32(sp_color(18, 22, 30, 230)), true);
+        backend.draw_quad(&bot_bg);
+        mut bt = SpRenderTextCmd { x: 12.0 as f32, y: 464.0 as f32, text: "[WASD/ARROWS] MOVE  [E] TALK  [SPACE] ATTACK  [1/2] MAP  [F5/F9] SAVE/LOAD", color: sp_col_light_gray(), scale: 1, screen_space: true };
+        backend.draw_text(&bt);
+
+        sp_ui_render((*g).ui, backend);
+    }
+}

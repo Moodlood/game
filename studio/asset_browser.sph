@@ -1,0 +1,175 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Asset Browser (v0.6.0)
+// Asset registry view, substring search/filter, thumbnail metadata,
+// and one-click validation via sph_file_exists.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+
+fn sp_ab_kind_all(): i32     { return -1; }
+fn sp_ab_kind_texture(): i32 { return 0; }
+fn sp_ab_kind_audio(): i32   { return 1; }
+fn sp_ab_kind_font(): i32    { return 2; }
+fn sp_ab_kind_scene(): i32   { return 3; }
+fn sp_ab_kind_tilemap(): i32 { return 4; }
+fn sp_ab_kind_prefab(): i32  { return 5; }
+
+struct SpStudioAssetEntry {
+    used: i32,
+    kind: i32,
+    valid: i32,
+    thumb_w: i32,
+    thumb_h: i32,
+    name_buf: *void, // 64 bytes
+    name_len: i32,
+    path_buf: *void, // 256 bytes
+    path_len: i32,
+}
+
+struct SpStudioAssetBrowser {
+    cap: i32,
+    count: i32,
+    filter_kind: i32,
+    entries: *SpStudioAssetEntry,
+    query_buf: *void, // 64 bytes
+    query_len: i32,
+}
+
+fn sp_ab_copy_str(dst: *void, max_cap: i32, src: string, out_len: *i32): void {
+    unsafe {
+        let n: i64 = sph_string_len(src);
+        mut w: i32 = 0;
+        mut i: i64 = 0 as i64;
+        while (i < n && w < max_cap - 1) {
+            sp_byte_set(dst, w as i64, sph_string_char_at(src, i));
+            w = w + 1;
+            i = i + (1 as i64);
+        }
+        sp_byte_set(dst, w as i64, 0);
+        *out_len = w;
+    }
+}
+
+fn sp_ab_create(capacity: i32): *SpStudioAssetBrowser {
+    mut c: i32 = capacity;
+    if (c < 16) { c = 64; }
+    unsafe {
+        let ab: *SpStudioAssetBrowser = sph_alloc(sizeof(SpStudioAssetBrowser) as i64) as *SpStudioAssetBrowser;
+        memset(ab as *void, 0, sizeof(SpStudioAssetBrowser) as i64);
+        (*ab).cap = c;
+        (*ab).filter_kind = sp_ab_kind_all();
+        (*ab).query_buf = sph_alloc(64 as i64);
+        memset((*ab).query_buf, 0, 64 as i64);
+        let esz: i64 = sizeof(SpStudioAssetEntry) as i64;
+        let mem: *SpStudioAssetEntry = sph_alloc((c as i64) * esz) as *SpStudioAssetEntry;
+        mut i: i32 = 0;
+        while (i < c) {
+            let ep: *SpStudioAssetEntry = ((mem as i64) + ((i as i64) * esz)) as *SpStudioAssetEntry;
+            memset(ep as *void, 0, esz);
+            (*ep).name_buf = sph_alloc(64 as i64);
+            (*ep).path_buf = sph_alloc(256 as i64);
+            memset((*ep).name_buf, 0, 64 as i64);
+            memset((*ep).path_buf, 0, 256 as i64);
+            i = i + 1;
+        }
+        (*ab).entries = mem;
+        return ab;
+    }
+}
+
+fn sp_ab_destroy(ab: *SpStudioAssetBrowser): void {
+    unsafe {
+        if ((ab as i64) == (0 as i64)) { return; }
+        if (((*ab).entries as i64) != (0 as i64)) {
+            let esz: i64 = sizeof(SpStudioAssetEntry) as i64;
+            mut i: i32 = 0;
+            while (i < (*ab).cap) {
+                let ep: *SpStudioAssetEntry = (((*ab).entries as i64) + ((i as i64) * esz)) as *SpStudioAssetEntry;
+                if (((*ep).name_buf as i64) != (0 as i64)) { sph_free((*ep).name_buf); }
+                if (((*ep).path_buf as i64) != (0 as i64)) { sph_free((*ep).path_buf); }
+                i = i + 1;
+            }
+            sph_free((*ab).entries as *void);
+        }
+        if (((*ab).query_buf as i64) != (0 as i64)) { sph_free((*ab).query_buf); }
+        sph_free(ab as *void);
+    }
+}
+
+fn sp_ab_add_asset(ab: *SpStudioAssetBrowser, kind: i32, name: string, path: string, tw: i32, th: i32): i32 {
+    unsafe {
+        if ((ab as i64) == (0 as i64) || (*ab).count >= (*ab).cap) { return -1; }
+        let idx: i32 = (*ab).count;
+        let esz: i64 = sizeof(SpStudioAssetEntry) as i64;
+        let ep: *SpStudioAssetEntry = (((*ab).entries as i64) + ((idx as i64) * esz)) as *SpStudioAssetEntry;
+        (*ep).used = 1;
+        (*ep).kind = kind;
+        (*ep).thumb_w = tw;
+        (*ep).thumb_h = th;
+        mut v_flag: i32 = 0;
+        if (sph_file_exists(path) != 0) { v_flag = 1; }
+        (*ep).valid = v_flag;
+        mut nl: i32 = 0;
+        mut pl: i32 = 0;
+        sp_ab_copy_str((*ep).name_buf, 64, name, &nl);
+        sp_ab_copy_str((*ep).path_buf, 256, path, &pl);
+        (*ep).name_len = nl;
+        (*ep).path_len = pl;
+        (*ab).count = (*ab).count + 1;
+        return idx;
+    }
+}
+
+fn sp_ab_set_filter(ab: *SpStudioAssetBrowser, kind: i32, query: string): void {
+    unsafe {
+        if ((ab as i64) == (0 as i64)) { return; }
+        (*ab).filter_kind = kind;
+        mut ql: i32 = 0;
+        sp_ab_copy_str((*ab).query_buf, 64, query, &ql);
+        (*ab).query_len = ql;
+    }
+}
+
+fn sp_ab_contains_ci(hay: *void, hay_len: i32, needle: *void, needle_len: i32): bool {
+    if (needle_len <= 0) { return true; }
+    if (needle_len > hay_len) { return false; }
+    mut i: i32 = 0;
+    while (i <= hay_len - needle_len) {
+        mut j: i32 = 0;
+        mut ok: bool = true;
+        while (j < needle_len && ok) {
+            mut c1: i32 = sp_byte_get(hay, (i + j) as i64);
+            mut c2: i32 = sp_byte_get(needle, j as i64);
+            if (c1 >= 65 && c1 <= 90) { c1 = c1 + 32; }
+            if (c2 >= 65 && c2 <= 90) { c2 = c2 + 32; }
+            if (c1 != c2) { ok = false; }
+            j = j + 1;
+        }
+        if (ok) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sp_ab_count_matching(ab: *SpStudioAssetBrowser): i32 {
+    unsafe {
+        if ((ab as i64) == (0 as i64)) { return 0; }
+        let esz: i64 = sizeof(SpStudioAssetEntry) as i64;
+        mut matches: i32 = 0;
+        mut i: i32 = 0;
+        while (i < (*ab).count) {
+            let ep: *SpStudioAssetEntry = (((*ab).entries as i64) + ((i as i64) * esz)) as *SpStudioAssetEntry;
+            if ((*ep).used != 0) {
+                let kind_ok: bool = ((*ab).filter_kind == sp_ab_kind_all()) || ((*ep).kind == (*ab).filter_kind);
+                if (kind_ok && sp_ab_contains_ci((*ep).name_buf, (*ep).name_len, (*ab).query_buf, (*ab).query_len)) {
+                    matches = matches + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return matches;
+    }
+}
+

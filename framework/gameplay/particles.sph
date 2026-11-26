@@ -1,0 +1,289 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Pooled Particle System (SIMD + Scalar)
+// SoA particle pool with f32x4 batch integration, velocity cone emitter,
+// burst/continuous modes, color/size curves, and SpSpriteBatch rendering.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/color.sph";
+import "../math/geom.sph";
+import "../gfx/sprite_batch.sph";
+
+struct SpParticlePool {
+    capacity: i32,
+    active_count: i32,
+    px: *f32,
+    py: *f32,
+    vx: *f32,
+    vy: *f32,
+    rot: *f32,
+    vrot: *f32,
+    life: *f32,
+    max_life: *f32,
+    size_start: *f32,
+    size_end: *f32,
+    col_start: *i32,
+    col_end: *i32,
+    active: *i32, // 0 or 1
+}
+
+struct SpParticleEmitter {
+    x: f32,
+    y: f32,
+    gravity_x: f32,
+    gravity_y: f32,
+    drag: f32,
+    angle_rad: f32,
+    spread_rad: f32,
+    speed_min: f32,
+    speed_max: f32,
+    life_min: f32,
+    life_max: f32,
+    size_start: f32,
+    size_end: f32,
+    col_start: i32,
+    col_end: i32,
+    rate: f32,         // particles per second (continuous)
+    accum: f32,
+    emitting: bool,
+    texture_id: i32,   // <=0 for solid quad
+    src_rect: SpRecti,
+    layer: i32,
+    rng_state: i32,
+}
+
+fn sp_particle_pool_create(capacity: i32): SpParticlePool {
+    // Round up to multiple of 4 for SIMD f32x4 batching
+    mut cap: i32 = ((capacity + 3) / 4) * 4;
+    if (cap < 16) { cap = 16; }
+    let fbytes: i64 = (cap as i64) * (4 as i64);
+    unsafe {
+        let px: *f32 = sph_alloc(fbytes) as *f32;
+        let py: *f32 = sph_alloc(fbytes) as *f32;
+        let vx: *f32 = sph_alloc(fbytes) as *f32;
+        let vy: *f32 = sph_alloc(fbytes) as *f32;
+        let rot: *f32 = sph_alloc(fbytes) as *f32;
+        let vrot: *f32 = sph_alloc(fbytes) as *f32;
+        let life: *f32 = sph_alloc(fbytes) as *f32;
+        let ml: *f32 = sph_alloc(fbytes) as *f32;
+        let ss: *f32 = sph_alloc(fbytes) as *f32;
+        let se: *f32 = sph_alloc(fbytes) as *f32;
+        let cs: *i32 = sph_alloc(fbytes) as *i32;
+        let ce: *i32 = sph_alloc(fbytes) as *i32;
+        let act: *i32 = sph_alloc(fbytes) as *i32;
+        memset(px as *void, 0, fbytes);
+        memset(py as *void, 0, fbytes);
+        memset(vx as *void, 0, fbytes);
+        memset(vy as *void, 0, fbytes);
+        memset(rot as *void, 0, fbytes);
+        memset(vrot as *void, 0, fbytes);
+        memset(life as *void, 0, fbytes);
+        memset(ml as *void, 0, fbytes);
+        memset(ss as *void, 0, fbytes);
+        memset(se as *void, 0, fbytes);
+        memset(cs as *void, 0, fbytes);
+        memset(ce as *void, 0, fbytes);
+        memset(act as *void, 0, fbytes);
+        return SpParticlePool {
+            capacity: cap, active_count: 0,
+            px: px, py: py, vx: vx, vy: vy, rot: rot, vrot: vrot,
+            life: life, max_life: ml, size_start: ss, size_end: se,
+            col_start: cs, col_end: ce, active: act,
+        };
+    }
+}
+
+fn sp_particle_pool_destroy(&p: SpParticlePool): void {
+    unsafe {
+        if ((p.px as i64) != (0 as i64)) { sph_free(p.px as *void); p.px = 0 as *f32; }
+        if ((p.py as i64) != (0 as i64)) { sph_free(p.py as *void); p.py = 0 as *f32; }
+        if ((p.vx as i64) != (0 as i64)) { sph_free(p.vx as *void); p.vx = 0 as *f32; }
+        if ((p.vy as i64) != (0 as i64)) { sph_free(p.vy as *void); p.vy = 0 as *f32; }
+        if ((p.rot as i64) != (0 as i64)) { sph_free(p.rot as *void); p.rot = 0 as *f32; }
+        if ((p.vrot as i64) != (0 as i64)) { sph_free(p.vrot as *void); p.vrot = 0 as *f32; }
+        if ((p.life as i64) != (0 as i64)) { sph_free(p.life as *void); p.life = 0 as *f32; }
+        if ((p.max_life as i64) != (0 as i64)) { sph_free(p.max_life as *void); p.max_life = 0 as *f32; }
+        if ((p.size_start as i64) != (0 as i64)) { sph_free(p.size_start as *void); p.size_start = 0 as *f32; }
+        if ((p.size_end as i64) != (0 as i64)) { sph_free(p.size_end as *void); p.size_end = 0 as *f32; }
+        if ((p.col_start as i64) != (0 as i64)) { sph_free(p.col_start as *void); p.col_start = 0 as *i32; }
+        if ((p.col_end as i64) != (0 as i64)) { sph_free(p.col_end as *void); p.col_end = 0 as *i32; }
+        if ((p.active as i64) != (0 as i64)) { sph_free(p.active as *void); p.active = 0 as *i32; }
+    }
+    p.capacity = 0;
+    p.active_count = 0;
+}
+
+fn sp_emitter_default(x: f32, y: f32): SpParticleEmitter {
+    return SpParticleEmitter {
+        x: x, y: y,
+        gravity_x: 0.0 as f32, gravity_y: 300.0 as f32, drag: 0.98 as f32,
+        angle_rad: -1.5707963 as f32, spread_rad: 0.6 as f32,
+        speed_min: 60.0 as f32, speed_max: 140.0 as f32,
+        life_min: 0.4 as f32, life_max: 0.9 as f32,
+        size_start: 8.0 as f32, size_end: 1.0 as f32,
+        col_start: -1, col_end: 16777215, // white -> transparent white
+        rate: 20.0 as f32, accum: 0.0 as f32, emitting: true,
+        texture_id: -1, src_rect: SpRecti { x: 0, y: 0, w: 0, h: 0 },
+        layer: 10, rng_state: 1337,
+    };
+}
+
+fn sp_emitter_rand_01(em: *SpParticleEmitter): f32 {
+    unsafe {
+        mut s: i32 = (*em).rng_state;
+        s = (s * 1103515245) + 12345;
+        (*em).rng_state = s;
+        let u: i32 = (s >> 16) & 32767;
+        return (u as f32) / (32767.0 as f32);
+    }
+}
+
+fn sp_emitter_spawn_one(pool: *SpParticlePool, em: *SpParticleEmitter): bool {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*pool).capacity) {
+            let ap: *i32 = (((*pool).active) as i64 + ((i * 4) as i64)) as *i32;
+            if (*ap == 0) {
+                let r_ang: f32 = sp_emitter_rand_01(em);
+                let r_spd: f32 = sp_emitter_rand_01(em);
+                let r_lif: f32 = sp_emitter_rand_01(em);
+                let ang: f32 = (*em).angle_rad + (r_ang - (0.5 as f32)) * (*em).spread_rad;
+                let spd: f32 = sp_lerp((*em).speed_min, (*em).speed_max, r_spd);
+                let lif: f32 = sp_max_f32(0.05 as f32, sp_lerp((*em).life_min, (*em).life_max, r_lif));
+
+                let off: i64 = (i * 4) as i64;
+                *((((*pool).px as i64) + off) as *f32) = (*em).x;
+                *((((*pool).py as i64) + off) as *f32) = (*em).y;
+                *((((*pool).vx as i64) + off) as *f32) = sp_cos(ang) * spd;
+                *((((*pool).vy as i64) + off) as *f32) = sp_sin(ang) * spd;
+                *((((*pool).rot as i64) + off) as *f32) = 0.0 as f32;
+                *((((*pool).vrot as i64) + off) as *f32) = (r_ang - (0.5 as f32)) * (4.0 as f32);
+                *((((*pool).life as i64) + off) as *f32) = lif;
+                *((((*pool).max_life as i64) + off) as *f32) = lif;
+                *((((*pool).size_start as i64) + off) as *f32) = (*em).size_start;
+                *((((*pool).size_end as i64) + off) as *f32) = (*em).size_end;
+                *((((*pool).col_start as i64) + off) as *i32) = (*em).col_start;
+                *((((*pool).col_end as i64) + off) as *i32) = (*em).col_end;
+                *ap = 1;
+                (*pool).active_count = (*pool).active_count + 1;
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sp_emitter_burst(pool: *SpParticlePool, em: *SpParticleEmitter, count: i32): i32 {
+    mut spawned: i32 = 0;
+    mut i: i32 = 0;
+    while (i < count) {
+        if (sp_emitter_spawn_one(pool, em)) { spawned = spawned + 1; }
+        else { break; }
+        i = i + 1;
+    }
+    return spawned;
+}
+
+fn sp_emitter_update(pool: *SpParticlePool, em: *SpParticleEmitter, dt: f32): void {
+    unsafe {
+        if (!(*em).emitting || (*em).rate <= (0.0 as f32) || dt <= (0.0 as f32)) { return; }
+        (*em).accum = (*em).accum + (*em).rate * dt;
+        let interval: f32 = (1.0 as f32) / (*em).rate;
+        mut guard: i32 = 0;
+        while ((*em).accum >= interval && guard < 32) {
+            (*em).accum = (*em).accum - interval;
+            sp_emitter_spawn_one(pool, em);
+            guard = guard + 1;
+        }
+    }
+}
+
+// SIMD 4-wide Euler step over the SoA particle pool
+fn sp_particle_pool_update_simd(pool: *SpParticlePool, em: *SpParticleEmitter, dt: f32): void {
+    unsafe {
+        let v_dt = f32x4::splat(dt);
+        let v_gx = f32x4::splat((*em).gravity_x * dt);
+        let v_gy = f32x4::splat((*em).gravity_y * dt);
+        let v_drag = f32x4::splat(sp_pow_approx((*em).drag, dt * (60.0 as f32)));
+
+        mut i: i32 = 0;
+        while (i + 4 <= (*pool).capacity) {
+            let off: i64 = (i * 4) as i64;
+            let pxp: *f32 = (((*pool).px as i64) + off) as *f32;
+            let pyp: *f32 = (((*pool).py as i64) + off) as *f32;
+            let vxp: *f32 = (((*pool).vx as i64) + off) as *f32;
+            let vyp: *f32 = (((*pool).vy as i64) + off) as *f32;
+            let rp: *f32 = (((*pool).rot as i64) + off) as *f32;
+            let vrp: *f32 = (((*pool).vrot as i64) + off) as *f32;
+            let lp: *f32 = (((*pool).life as i64) + off) as *f32;
+
+            let vx_new = (f32x4::load(vxp) + v_gx) * v_drag;
+            let vy_new = (f32x4::load(vyp) + v_gy) * v_drag;
+            f32x4::store(vxp, vx_new);
+            f32x4::store(vyp, vy_new);
+            f32x4::store(pxp, f32x4::load(pxp) + vx_new * v_dt);
+            f32x4::store(pyp, f32x4::load(pyp) + vy_new * v_dt);
+            f32x4::store(rp, f32x4::load(rp) + f32x4::load(vrp) * v_dt);
+            f32x4::store(lp, f32x4::load(lp) - v_dt);
+
+            mut k: i32 = 0;
+            while (k < 4) {
+                let idx: i32 = i + k;
+                let ap: *i32 = (((*pool).active as i64) + ((idx * 4) as i64)) as *i32;
+                if (*ap != 0) {
+                    let lv: f32 = *(((((*pool).life) as i64) + ((idx * 4) as i64)) as *f32);
+                    if (lv <= (0.0 as f32)) {
+                        *ap = 0;
+                        (*pool).active_count = (*pool).active_count - 1;
+                    }
+                }
+                k = k + 1;
+            }
+            i = i + 4;
+        }
+    }
+}
+
+fn sp_pow_approx(base: f32, exp: f32): f32 {
+    return sp_clamp_f32((1.0 as f32) - ((1.0 as f32) - base) * exp, 0.0 as f32, 1.0 as f32);
+}
+
+fn sp_particle_pool_render(pool: *SpParticlePool, batch: *SpSpriteBatch, em: *SpParticleEmitter): void {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*pool).capacity) {
+            let off: i64 = (i * 4) as i64;
+            let act: i32 = *((((*pool).active as i64) + off) as *i32);
+            if (act != 0) {
+                let life: f32 = *((((*pool).life as i64) + off) as *f32);
+                let ml: f32 = sp_max_f32(0.001 as f32, *((((*pool).max_life as i64) + off) as *f32));
+                let t: f32 = sp_clamp_f32((1.0 as f32) - (life / ml), 0.0 as f32, 1.0 as f32);
+                let sz: f32 = sp_lerp(*((((*pool).size_start as i64) + off) as *f32), *((((*pool).size_end as i64) + off) as *f32), t);
+                let col_u0: i32 = *((((*pool).col_start as i64) + off) as *i32);
+                let col_u1: i32 = *((((*pool).col_end as i64) + off) as *i32);
+                let col: i32 = sp_color_to_u32(sp_color_lerp(sp_u32_to_color(col_u0), sp_u32_to_color(col_u1), t));
+                let px: f32 = *((((*pool).px as i64) + off) as *f32);
+                let py: f32 = *((((*pool).py as i64) + off) as *f32);
+
+                mut cmd: SpSprite = sp_sprite_make(0, 0, 0, 0, 0, px - sz * (0.5 as f32), py - sz * (0.5 as f32), sz, sz);
+                cmd.color = col;
+                cmd.layer = (*em).layer;
+                cmd.sort_order = i;
+                if ((*em).texture_id > 0) {
+                    cmd.texture_id = (*em).texture_id;
+                    cmd.src_x = (*em).src_rect.x;
+                    cmd.src_y = (*em).src_rect.y;
+                    cmd.src_w = (*em).src_rect.w;
+                    cmd.src_h = (*em).src_rect.h;
+                }
+                sp_batch_submit(*batch, cmd);
+            }
+            i = i + 1;
+        }
+    }
+}

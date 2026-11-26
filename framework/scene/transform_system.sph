@@ -1,0 +1,204 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Hierarchical Transform Propagation System
+// Local-to-world matrix evaluation, dirty subtree invalidation, on-demand sync.
+// ============================================================================
+
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/transform.sph";
+import "object.sph";
+import "ecs.sph";
+
+fn sp_xform_mark_dirty_slot(&ecs: SpEcsWorld, slot: i32): void {
+    let id: SpEntityId = sp_obj_slot_id(ecs.objects, slot);
+    if (!sp_ecs_is_alive(ecs, id)) { return; }
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) != (0 as i64)) {
+            (*xf).dirty = true;
+        }
+        mut child: i32 = *(((((*ecs.objects).first_children) as i64) + ((slot as i64) * (4 as i64))) as *i32);
+        while (child >= 0) {
+            let next: i32 = *(((((*ecs.objects).next_siblings) as i64) + ((child as i64) * (4 as i64))) as *i32);
+            sp_xform_mark_dirty_slot(ecs, child);
+            child = next;
+        }
+    }
+}
+
+fn sp_xform_mark_dirty(&ecs: SpEcsWorld, id: SpEntityId): void {
+    if (!sp_ecs_is_alive(ecs, id)) { return; }
+    sp_xform_mark_dirty_slot(ecs, id.index);
+}
+
+fn sp_xform_set_parent(&ecs: SpEcsWorld, child: SpEntityId, parent: SpEntityId): bool {
+    let ok: bool = sp_obj_set_parent(ecs.objects, child, parent);
+    if (ok) {
+        sp_xform_mark_dirty(ecs, child);
+    }
+    return ok;
+}
+
+fn sp_xform_set_local_pos(&ecs: SpEcsWorld, id: SpEntityId, pos: SpVec2): void {
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) == (0 as i64)) { return; }
+        (*xf).local_x = pos.x;
+        (*xf).local_y = pos.y;
+        sp_xform_mark_dirty(ecs, id);
+    }
+}
+
+fn sp_xform_set_local_rot(&ecs: SpEcsWorld, id: SpEntityId, rot_rad: f32): void {
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) == (0 as i64)) { return; }
+        (*xf).local_rot = rot_rad;
+        sp_xform_mark_dirty(ecs, id);
+    }
+}
+
+fn sp_xform_set_local_scale(&ecs: SpEcsWorld, id: SpEntityId, scale: SpVec2): void {
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) == (0 as i64)) { return; }
+        (*xf).local_sx = scale.x;
+        (*xf).local_sy = scale.y;
+        sp_xform_mark_dirty(ecs, id);
+    }
+}
+
+fn sp_xform_sync_recursive(&ecs: SpEcsWorld, slot: i32, parent_has_xf: bool,
+                           p_mat: SpMat3, p_rot: f32, p_sx: f32, p_sy: f32,
+                           force_dirty: bool): i32 {
+    let id: SpEntityId = sp_obj_slot_id(ecs.objects, slot);
+    if (!sp_ecs_is_alive(ecs, id)) { return 0; }
+
+    mut updated: i32 = 0;
+    mut cur_has_xf: bool = false;
+    mut cur_mat: SpMat3 = p_mat;
+    mut cur_rot: f32 = p_rot;
+    mut cur_sx: f32 = p_sx;
+    mut cur_sy: f32 = p_sy;
+    mut child_force: bool = force_dirty;
+
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) != (0 as i64)) {
+            cur_has_xf = true;
+            if ((*xf).dirty || force_dirty) {
+                let c: f32 = sp_cos((*xf).local_rot);
+                let s: f32 = sp_sin((*xf).local_rot);
+                let l00: f32 = c * (*xf).local_sx;
+                let l01: f32 = (-s) * (*xf).local_sy;
+                let l02: f32 = (*xf).local_x;
+                let l10: f32 = s * (*xf).local_sx;
+                let l11: f32 = c * (*xf).local_sy;
+                let l12: f32 = (*xf).local_y;
+
+                if (parent_has_xf) {
+                    (*xf).m00 = p_mat.m00 * l00 + p_mat.m01 * l10;
+                    (*xf).m01 = p_mat.m00 * l01 + p_mat.m01 * l11;
+                    (*xf).m02 = p_mat.m00 * l02 + p_mat.m01 * l12 + p_mat.m02;
+                    (*xf).m10 = p_mat.m10 * l00 + p_mat.m11 * l10;
+                    (*xf).m11 = p_mat.m10 * l01 + p_mat.m11 * l11;
+                    (*xf).m12 = p_mat.m10 * l02 + p_mat.m11 * l12 + p_mat.m12;
+                    (*xf).m20 = 0.0 as f32;
+                    (*xf).m21 = 0.0 as f32;
+                    (*xf).m22 = 1.0 as f32;
+                    (*xf).world_rot = p_rot + (*xf).local_rot;
+                    (*xf).world_sx = p_sx * (*xf).local_sx;
+                    (*xf).world_sy = p_sy * (*xf).local_sy;
+                } else {
+                    (*xf).m00 = l00; (*xf).m01 = l01; (*xf).m02 = l02;
+                    (*xf).m10 = l10; (*xf).m11 = l11; (*xf).m12 = l12;
+                    (*xf).m20 = 0.0 as f32; (*xf).m21 = 0.0 as f32; (*xf).m22 = 1.0 as f32;
+                    (*xf).world_rot = (*xf).local_rot;
+                    (*xf).world_sx = (*xf).local_sx;
+                    (*xf).world_sy = (*xf).local_sy;
+                }
+                (*xf).world_x = (*xf).m02;
+                (*xf).world_y = (*xf).m12;
+                (*xf).dirty = false;
+                child_force = true;
+                updated = updated + 1;
+            }
+            cur_mat = SpMat3 {
+                m00: (*xf).m00, m01: (*xf).m01, m02: (*xf).m02,
+                m10: (*xf).m10, m11: (*xf).m11, m12: (*xf).m12,
+                m20: (*xf).m20, m21: (*xf).m21, m22: (*xf).m22,
+            };
+            cur_rot = (*xf).world_rot;
+            cur_sx = (*xf).world_sx;
+            cur_sy = (*xf).world_sy;
+        }
+
+        mut child: i32 = *(((((*ecs.objects).first_children) as i64) + ((slot as i64) * (4 as i64))) as *i32);
+        while (child >= 0) {
+            let next: i32 = *(((((*ecs.objects).next_siblings) as i64) + ((child as i64) * (4 as i64))) as *i32);
+            updated = updated + sp_xform_sync_recursive(ecs, child, cur_has_xf, cur_mat, cur_rot, cur_sx, cur_sy, child_force);
+            child = next;
+        }
+    }
+    return updated;
+}
+
+fn sp_xform_sync_hierarchy(&ecs: SpEcsWorld): i32 {
+    mut total_updated: i32 = 0;
+    let id_mat: SpMat3 = sp_mat3_identity();
+    mut i: i32 = 0;
+    unsafe {
+        let hw: i32 = (*ecs.objects).high_water;
+        while (i < hw) {
+            let off4: i64 = (i as i64) * (4 as i64);
+            let al: i32 = *(((((*ecs.objects).alive) as i64) + off4) as *i32);
+            if (al != 0) {
+                let p: i32 = *(((((*ecs.objects).parents) as i64) + off4) as *i32);
+                if (p < 0) {
+                    total_updated = total_updated + sp_xform_sync_recursive(ecs, i, false, id_mat, 0.0 as f32, 1.0 as f32, 1.0 as f32, false);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return total_updated;
+}
+
+fn sp_xform_sync_entity_chain(&ecs: SpEcsWorld, id: SpEntityId): void {
+    if (!sp_ecs_is_alive(ecs, id)) { return; }
+    mut root: i32 = id.index;
+    mut steps: i32 = 0;
+    unsafe {
+        while (steps < (*ecs.objects).capacity) {
+            let p: i32 = *(((((*ecs.objects).parents) as i64) + ((root as i64) * (4 as i64))) as *i32);
+            if (p < 0) { break; }
+            root = p;
+            steps = steps + 1;
+        }
+    }
+    sp_xform_sync_recursive(ecs, root, false, sp_mat3_identity(), 0.0 as f32, 1.0 as f32, 1.0 as f32, false);
+}
+
+fn sp_xform_get_world(&ecs: SpEcsWorld, id: SpEntityId, &out_xf: SpTransformComp): bool {
+    unsafe {
+        let xf: *SpTransformComp = sp_ecs_get_transform(ecs, id);
+        if ((xf as i64) == (0 as i64)) { return false; }
+        if ((*xf).dirty) {
+            sp_xform_sync_entity_chain(ecs, id);
+        }
+        out_xf.local_x = (*xf).local_x; out_xf.local_y = (*xf).local_y;
+        out_xf.local_rot = (*xf).local_rot;
+        out_xf.local_sx = (*xf).local_sx; out_xf.local_sy = (*xf).local_sy;
+        out_xf.world_x = (*xf).world_x; out_xf.world_y = (*xf).world_y;
+        out_xf.world_rot = (*xf).world_rot;
+        out_xf.world_sx = (*xf).world_sx; out_xf.world_sy = (*xf).world_sy;
+        out_xf.m00 = (*xf).m00; out_xf.m01 = (*xf).m01; out_xf.m02 = (*xf).m02;
+        out_xf.m10 = (*xf).m10; out_xf.m11 = (*xf).m11; out_xf.m12 = (*xf).m12;
+        out_xf.m20 = (*xf).m20; out_xf.m21 = (*xf).m21; out_xf.m22 = (*xf).m22;
+        out_xf.dirty = (*xf).dirty;
+        out_xf.enabled = (*xf).enabled;
+        return true;
+    }
+}

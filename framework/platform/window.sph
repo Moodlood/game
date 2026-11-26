@@ -1,0 +1,108 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Platform Window Management
+// ============================================================================
+
+import "win32_ffi.sph";
+import "../math/vec.sph";
+
+struct SpWindow {
+    hwnd: *void,
+    title: string,
+    width: i32,
+    height: i32,
+    is_open: bool,
+    is_fullscreen: bool,
+}
+
+fn sp_window_create_null(): SpWindow {
+    unsafe {
+        return SpWindow {
+            hwnd: 0 as *void,
+            title: "",
+            width: 0,
+            height: 0,
+            is_open: false,
+            is_fullscreen: false,
+        };
+    }
+}
+
+fn sp_window_create(title: string, width: i32, height: i32, fullscreen: bool): SpWindow {
+    let handle: *void = sph_gui_window_create(title, width, height);
+    mut ok: bool = false;
+    unsafe {
+        ok = (handle as i64) != (0 as i64);
+    }
+    if (ok) {
+        sph_gui_window_show(handle, 1);
+        if (fullscreen) {
+            sph_gui_window_toggle_fullscreen(handle);
+        }
+    }
+    return SpWindow {
+        hwnd: handle,
+        title: title,
+        width: width,
+        height: height,
+        is_open: ok,
+        is_fullscreen: fullscreen,
+    };
+}
+
+fn sp_window_is_valid(win: SpWindow): bool {
+    unsafe {
+        return (win.hwnd as i64) != (0 as i64);
+    }
+}
+
+fn sp_window_set_title(win: SpWindow, title: string): void {
+    if (!sp_window_is_valid(win)) { return; }
+    sph_gui_window_set_title(win.hwnd, title);
+}
+
+fn sp_window_pump(&win: SpWindow): bool {
+    if (!sp_window_is_valid(win)) {
+        win.is_open = false;
+        return false;
+    }
+    let running: i32 = sph_gui_pump_events();
+    if (running == 0) {
+        win.is_open = false;
+        return false;
+    }
+    let open_flag: i32 = sph_gui_window_is_open(win.hwnd);
+    if (open_flag == 0) {
+        win.is_open = false;
+        return false;
+    }
+    return true;
+}
+
+fn sp_window_close(&win: SpWindow): void {
+    if (!sp_window_is_valid(win)) { return; }
+    sph_gui_window_close(win.hwnd);
+    win.is_open = false;
+}
+
+fn sp_window_toggle_fullscreen(&win: SpWindow): void {
+    if (!sp_window_is_valid(win)) { return; }
+    sph_gui_window_toggle_fullscreen(win.hwnd);
+    win.is_fullscreen = !win.is_fullscreen;
+}
+
+fn sp_window_get_mouse_client(win: SpWindow): SpVec2i {
+    mut pt: SpVec2i = SpVec2i { x: 0, y: 0 };
+    if (!sp_window_is_valid(win)) { return pt; }
+    unsafe {
+        GetCursorPos(&pt);
+        ScreenToClient(win.hwnd, &pt);
+    }
+    return pt;
+}
+
+fn sp_window_show_dialog(win: SpWindow, message: string, title: string): void {
+    sph_gui_messagebox(win.hwnd, message, title, 64);
+}
+

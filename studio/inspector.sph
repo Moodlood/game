@@ -1,0 +1,65 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Live Property Inspector (v0.6.0)
+// Live editing of Transform, Sprite, RigidBody, and UI node properties,
+// with undo/redo command recording and UI widget synchronization.
+// ============================================================================
+
+import "../framework/scene/ecs.sph";
+import "../framework/ui/ui_tree.sph";
+import "undo_redo.sph";
+
+fn sp_studio_inspect_set_pos(ecs: *SpEcsWorld, cmds: *SpStudioCmdStack, id: SpEntityId, nx: f32, ny: f32): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+        if ((tp as i64) == (0 as i64)) { return false; }
+        if ((cmds as i64) != (0 as i64)) {
+            sp_cmd_push_transform(
+                cmds, id,
+                (*tp).local_x, (*tp).local_y, (*tp).local_rot, (*tp).local_sx, (*tp).local_sy,
+                nx, ny, (*tp).local_rot, (*tp).local_sx, (*tp).local_sy
+            );
+        }
+        (*tp).local_x = nx;
+        (*tp).local_y = ny;
+        (*tp).dirty = true;
+        return true;
+    }
+}
+
+fn sp_studio_inspect_set_sprite_layer(ecs: *SpEcsWorld, id: SpEntityId, layer: i32, sort_order: i32, flip_x: bool): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        let sp: *SpSpriteComp = sp_ecs_get_sprite(*ecs, id);
+        if ((sp as i64) == (0 as i64)) { return false; }
+        (*sp).layer = layer;
+        (*sp).sort_order = sort_order;
+        (*sp).flip_x = flip_x;
+        return true;
+    }
+}
+
+fn sp_studio_inspect_set_rigidbody(ecs: *SpEcsWorld, id: SpEntityId, mass: f32, drag: f32): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        let rb: *SpRigidBodyComp = sp_ecs_get_rigidbody(*ecs, id);
+        if ((rb as i64) == (0 as i64)) { return false; }
+        (*rb).mass = mass;
+        (*rb).drag = drag;
+        return true;
+    }
+}
+
+fn sp_studio_inspect_set_ui_rect(ui: *SpUiContext, id: SpUiId, x: f32, y: f32, w: f32, h: f32): bool {
+    let np: *SpUiNode = sp_ui_get_node(ui, id);
+    unsafe {
+        if ((np as i64) == (0 as i64)) { return false; }
+        (*np).x = x;
+        (*np).y = y;
+        (*np).w = w;
+        (*np).h = h;
+        return true;
+    }
+}

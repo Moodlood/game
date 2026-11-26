@@ -1,0 +1,76 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Game-Specific Animation Clips & Atlas Mapping
+// Uses generic framework/anim/sprite_anim.sph stepper.
+// ============================================================================
+
+import "../../framework/math/vec.sph";
+import "../../framework/math/geom.sph";
+import "../../framework/anim/sprite_anim.sph";
+
+fn bf_clip_idle(): i32       { return 0; }
+fn bf_clip_run(): i32        { return 1; }
+fn bf_clip_jump(): i32       { return 2; }
+fn bf_clip_fall(): i32       { return 3; }
+fn bf_clip_coin(): i32       { return 4; }
+fn bf_clip_slime(): i32      { return 5; }
+fn bf_clip_drone(): i32      { return 6; }
+fn bf_clip_turret(): i32     { return 7; }
+fn bf_clip_boss(): i32       { return 8; }
+fn bf_clip_platform(): i32   { return 9; }
+fn bf_clip_crumble(): i32    { return 10; }
+fn bf_clip_checkpoint(): i32 { return 11; }
+fn bf_clip_bullet(): i32     { return 12; }
+
+fn bf_get_clip_desc(clip_id: i32): SpAnimClipDesc {
+    if (clip_id == bf_clip_idle()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 0, 64, 24, 32, 24, true);
+    }
+    if (clip_id == bf_clip_run()) {
+        return sp_anim_clip_desc(clip_id, 2, 0.12 as f32, 24, 64, 24, 32, 24, true);
+    }
+    if (clip_id == bf_clip_jump() || clip_id == bf_clip_fall()) {
+        return sp_anim_clip_desc(clip_id, 1, 1.0 as f32, 72, 64, 24, 32, 24, false);
+    }
+    if (clip_id == bf_clip_coin()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.15 as f32, 64, 0, 16, 16, 16, true);
+    }
+    if (clip_id == bf_clip_slime()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.20 as f32, 48, 16, 16, 16, 16, true);
+    }
+    if (clip_id == bf_clip_drone()) {
+        return sp_anim_clip_desc(clip_id, 2, 0.10 as f32, 80, 16, 16, 16, 0, true);
+    }
+    if (clip_id == bf_clip_turret()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 96, 16, 16, 16, 0, true);
+    }
+    if (clip_id == bf_clip_boss()) {
+        return sp_anim_clip_desc(clip_id, 2, 0.15 as f32, 0, 32, 24, 32, 0, true);
+    }
+    if (clip_id == bf_clip_platform()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 48, 32, 32, 12, 0, true);
+    }
+    if (clip_id == bf_clip_crumble()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 80, 32, 16, 16, 0, true);
+    }
+    if (clip_id == bf_clip_checkpoint()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 96, 32, 16, 24, 0, true);
+    }
+    if (clip_id == bf_clip_bullet()) {
+        return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 112, 32, 8, 8, 0, true);
+    }
+    return sp_anim_clip_desc(clip_id, 1, 0.25 as f32, 0, 0, 16, 16, 0, true);
+}
+
+fn bf_anim_update(state: SpAnimState, dt: f32): SpAnimState {
+    let desc: SpAnimClipDesc = bf_get_clip_desc(state.clip_id);
+    return sp_anim_update_with_desc(state, desc, dt);
+}
+
+fn bf_anim_get_atlas_coords(state: SpAnimState): SpVec2i {
+    let desc: SpAnimClipDesc = bf_get_clip_desc(state.clip_id);
+    let r: SpRecti = sp_anim_get_frame_rect(state, desc);
+    return SpVec2i { x: r.x, y: r.y };
+}
+

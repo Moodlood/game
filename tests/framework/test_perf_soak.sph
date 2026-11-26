@@ -1,0 +1,137 @@
+<?php
+
+// ============================================================================
+// Phase 10 Test: Performance, Stability & Production Readiness (v0.7.0)
+// Tests: SpFrameArena, SpBlockPool, SpJobSystem, SpProfiler (QPC zones +
+// rolling history), SpCrashContext, SIMD vs scalar batch Euler parity (<1e-4),
+// and a 10,000-frame headless soak test with zero heap leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+class TestJobCounter implements SpJobTask {
+    sum: i32;
+    fn run(arg: i32): void {
+        this.sum = this.sum + arg;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    // 1. FrameArena & BlockPool
+    let arena: *SpFrameArena = sp_arena_create(4096 as i64);
+    let p1: *void = sp_arena_alloc(arena, 128 as i64, 16 as i64);
+    let p2: *void = sp_arena_alloc(arena, 256 as i64, 16 as i64);
+    unsafe {
+        assert_true((p1 as i64) != (0 as i64) && (p2 as i64) > (p1 as i64), "FAIL: arena alloc", fails);
+        sp_arena_reset(arena);
+        assert_true((*arena).offset == (0 as i64), "FAIL: arena reset", fails);
+    }
+
+    let pool: *SpBlockPool = sp_blkpool_create(32 as i64, 16);
+    let b1: *void = sp_blkpool_alloc(pool);
+    let b2: *void = sp_blkpool_alloc(pool);
+    unsafe {
+        assert_true((b1 as i64) != (0 as i64) && (b2 as i64) != (0 as i64) && (*pool).used_count == 2, "FAIL: blkpool alloc", fails);
+        assert_true(sp_blkpool_free(pool, b1) && (*pool).used_count == 1, "FAIL: blkpool free", fails);
+        assert_true(sp_blkpool_free(pool, b2) && (*pool).used_count == 0, "FAIL: blkpool free 2", fails);
+    }
+
+    // 2. Job System
+    let jobs: *SpJobSystem = sp_jobs_create(16);
+    mut jc = new TestJobCounter();
+    jc.sum = 0;
+    let h1: i32 = sp_jobs_dispatch(jobs, jc, 10, -1);
+    let h2: i32 = sp_jobs_dispatch(jobs, jc, 32, h1);
+    assert_true(sp_jobs_is_done(jobs, h1) && sp_jobs_is_done(jobs, h2) && jc.sum == 42, "FAIL: job system", fails);
+
+    // 3. SIMD vs Scalar Batch Euler Parity (< 1e-4 epsilon)
+    let cnt: i32 = 256;
+    unsafe {
+        let p_simd: *f32 = sph_alloc((cnt * 4) as i64) as *f32;
+        let p_scal: *f32 = sph_alloc((cnt * 4) as i64) as *f32;
+        let vel: *f32 = sph_alloc((cnt * 4) as i64) as *f32;
+        mut i: i32 = 0;
+        while (i < cnt) {
+            let off: i64 = (i * 4) as i64;
+            *(((p_simd as i64) + off) as *f32) = (i as f32) * (0.5 as f32);
+            *(((p_scal as i64) + off) as *f32) = (i as f32) * (0.5 as f32);
+            *(((vel as i64) + off) as *f32) = ((i % 7) as f32) + (1.25 as f32);
+            i = i + 1;
+        }
+        sp_simd_batch_euler(p_simd, vel, cnt, 0.016 as f32);
+        sp_scalar_euler_step_4(p_scal, vel, cnt, 0.016 as f32);
+        mut max_err: f32 = 0.0 as f32;
+        i = 0;
+        while (i < cnt) {
+            let off: i64 = (i * 4) as i64;
+            let diff: f32 = sp_abs_f32((*(((p_simd as i64) + off) as *f32)) - (*(((p_scal as i64) + off) as *f32)));
+            if (diff > max_err) { max_err = diff; }
+            i = i + 1;
+        }
+        assert_true(max_err < (0.0001 as f32), "FAIL: SIMD vs scalar Euler parity", fails);
+        sph_free(p_simd as *void);
+        sph_free(p_scal as *void);
+        sph_free(vel as *void);
+    }
+
+    // 4. Crash Handler Install & Report + Profiler 10,000-Frame Headless Soak
+    sp_crash_install_handler();
+    let crash_p: string = "bin/tests/test_crash_diag.log";
+    assert_true(sp_crash_write_report(crash_p, "SoakTest", "Diagnostic check"), "FAIL: crash report write", fails);
+    sph_file_delete(crash_p);
+
+    let prof: *SpProfiler = sp_prof_create();
+    mut ecs: SpEcsWorld = sp_ecs_create(32);
+    let ent: SpEntityId = sp_ecs_create_entity(ecs, "SoakEnt");
+    sp_ecs_add_transform(ecs, ent, sp_transform_comp_default());
+
+    let bytes_before_soak: i64 = sph_current_bytes();
+    mut frame: i32 = 0;
+    while (frame < 10000) {
+        sp_prof_begin_frame(prof);
+        sp_prof_begin_zone(prof, 0);
+        sp_arena_reset(arena);
+        let scratch: *void = sp_arena_alloc(arena, 64 as i64, 8 as i64);
+        let blk: *void = sp_blkpool_alloc(pool);
+        sp_blkpool_free(pool, blk);
+        sp_jobs_reset(jobs);
+        sp_prof_end_zone(prof, 0);
+        sp_prof_set_counters(prof, 1, 1, 0);
+        sp_prof_end_frame(prof);
+        frame = frame + 1;
+    }
+    let bytes_after_soak: i64 = sph_current_bytes();
+    assert_true(bytes_after_soak == bytes_before_soak, "FAIL: 10,000-frame soak leaked heap bytes", fails);
+    assert_true(sp_prof_avg_frame_ms(prof) >= (0.0 as f32), "FAIL: profiler avg frame ms", fails);
+
+    sp_ecs_destroy(ecs);
+    sp_prof_destroy(prof);
+    sp_jobs_destroy(jobs);
+    sp_blkpool_destroy(pool);
+    sp_arena_destroy(arena);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_perf_soak!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_perf_soak (arena, blkpool, jobs, profiler, crash, SIMD parity, 10k-frame soak, zero leaks)");
+    return 0;
+}
+

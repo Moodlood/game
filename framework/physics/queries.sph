@@ -1,0 +1,568 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Spatial Queries & Swept CCD
+// Raycast, RaycastAll, PointQuery, OverlapShape, ClosestPoint, and Swept AABB
+// Continuous Collision Detection (CCD) with layer-mask filtering.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/geom.sph";
+import "aabb.sph";
+import "shapes.sph";
+import "narrowphase.sph";
+import "spatial_hash.sph";
+import "world.sph";
+
+struct SpRayQuery {
+    ox: f32,
+    oy: f32,
+    dx: f32,
+    dy: f32,
+    max_dist: f32,
+    layer_mask: i32,
+    include_triggers: bool,
+}
+
+struct SpRaycastHit {
+    hit: bool,
+    body_index: i32,
+    body_gen: i32,
+    point_x: f32,
+    point_y: f32,
+    normal_x: f32,
+    normal_y: f32,
+    fraction: f32,
+    distance: f32,
+}
+
+struct SpPointQuery {
+    x: f32,
+    y: f32,
+    layer_mask: i32,
+    include_triggers: bool,
+}
+
+struct SpOverlapQuery {
+    shape: *SpShape2D,
+    x: f32,
+    y: f32,
+    rot: f32,
+    layer_mask: i32,
+    include_triggers: bool,
+}
+
+struct SpQueryHitList {
+    hits: *SpRaycastHit,
+    max_hits: i32,
+}
+
+struct SpQueryBodyList {
+    ids: *SpBodyId,
+    max_out: i32,
+}
+
+struct SpSweepResult {
+    hit: bool,
+    toi: f32,
+    normal_x: f32,
+    normal_y: f32,
+}
+
+fn sp_raycast_hit_empty(): SpRaycastHit {
+    return SpRaycastHit {
+        hit: false, body_index: -1, body_gen: 0,
+        point_x: 0.0 as f32, point_y: 0.0 as f32,
+        normal_x: 0.0 as f32, normal_y: 0.0 as f32,
+        fraction: 1.0 as f32, distance: 0.0 as f32,
+    };
+}
+
+// Ray vs AABB slab intersection (dir = normalized * max_dist)
+fn sp_ray_vs_aabb(ox: f32, oy: f32, rx: f32, ry: f32, box: *SpAABB, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        mut tmin: f32 = 0.0 as f32;
+        mut tmax: f32 = 1.0 as f32;
+        mut nx: f32 = 0.0 as f32;
+        mut ny: f32 = 0.0 as f32;
+
+        if (sp_abs_f32(rx) < sp_epsilon()) {
+            let bmin_x: f32 = (*box).min_x;
+            let bmax_x: f32 = (*box).max_x;
+            if (ox < bmin_x || ox > bmax_x) { return false; }
+        } else {
+            let inv_x: f32 = (1.0 as f32) / rx;
+            mut t1: f32 = ((*box).min_x - ox) * inv_x;
+            mut t2: f32 = ((*box).max_x - ox) * inv_x;
+            mut s_nx: f32 = -1.0 as f32;
+            if (t1 > t2) {
+                let tmp: f32 = t1; t1 = t2; t2 = tmp;
+                s_nx = 1.0 as f32;
+            }
+            if (t1 > tmin) { tmin = t1; nx = s_nx; ny = 0.0 as f32; }
+            if (t2 < tmax) { tmax = t2; }
+            if (tmin > tmax) { return false; }
+        }
+
+        if (sp_abs_f32(ry) < sp_epsilon()) {
+            let bmin_y: f32 = (*box).min_y;
+            let bmax_y: f32 = (*box).max_y;
+            if (oy < bmin_y || oy > bmax_y) { return false; }
+        } else {
+            let inv_y: f32 = (1.0 as f32) / ry;
+            mut t1: f32 = ((*box).min_y - oy) * inv_y;
+            mut t2: f32 = ((*box).max_y - oy) * inv_y;
+            mut s_ny: f32 = -1.0 as f32;
+            if (t1 > t2) {
+                let tmp: f32 = t1; t1 = t2; t2 = tmp;
+                s_ny = 1.0 as f32;
+            }
+            if (t1 > tmin) { tmin = t1; nx = 0.0 as f32; ny = s_ny; }
+            if (t2 < tmax) { tmax = t2; }
+            if (tmin > tmax) { return false; }
+        }
+
+        (*out_hit).hit = true;
+        (*out_hit).fraction = tmin;
+        (*out_hit).point_x = ox + rx * tmin;
+        (*out_hit).point_y = oy + ry * tmin;
+        (*out_hit).normal_x = nx;
+        (*out_hit).normal_y = ny;
+        return true;
+    }
+}
+
+fn sp_ray_vs_circle(ox: f32, oy: f32, rx: f32, ry: f32, c: *SpCircle, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        let fx: f32 = ox - (*c).x;
+        let fy: f32 = oy - (*c).y;
+        let a: f32 = rx * rx + ry * ry;
+        if (a <= sp_epsilon()) { return false; }
+        let b: f32 = (2.0 as f32) * (fx * rx + fy * ry);
+        let c_val: f32 = (fx * fx + fy * fy) - ((*c).radius * (*c).radius);
+        if (c_val <= (0.0 as f32)) {
+            (*out_hit).hit = true;
+            (*out_hit).fraction = 0.0 as f32;
+            (*out_hit).point_x = ox;
+            (*out_hit).point_y = oy;
+            let len: f32 = sp_sqrt(fx * fx + fy * fy);
+            if (len > sp_epsilon()) { (*out_hit).normal_x = fx / len; (*out_hit).normal_y = fy / len; }
+            else { (*out_hit).normal_x = 0.0 as f32; (*out_hit).normal_y = -1.0 as f32; }
+            return true;
+        }
+        let disc: f32 = b * b - (4.0 as f32) * a * c_val;
+        if (disc < (0.0 as f32)) { return false; }
+        let t: f32 = (-b - sp_sqrt(disc)) / ((2.0 as f32) * a);
+        let zero_f: f32 = 0.0 as f32;
+        let one_f: f32 = 1.0 as f32;
+        if (t < zero_f || t > one_f) { return false; }
+        let hx: f32 = ox + rx * t;
+        let hy: f32 = oy + ry * t;
+        let nx: f32 = (hx - (*c).x) / (*c).radius;
+        let ny: f32 = (hy - (*c).y) / (*c).radius;
+        (*out_hit).hit = true;
+        (*out_hit).fraction = t;
+        (*out_hit).point_x = hx;
+        (*out_hit).point_y = hy;
+        (*out_hit).normal_x = nx;
+        (*out_hit).normal_y = ny;
+        return true;
+    }
+}
+
+fn sp_ray_vs_poly(ox: f32, oy: f32, rx: f32, ry: f32, wp: *SpWorldPoly, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        mut best_t: f32 = 2.0 as f32;
+        mut best_nx: f32 = 0.0 as f32;
+        mut best_ny: f32 = 0.0 as f32;
+        mut found: bool = false;
+
+        let cnt: i32 = (*wp).count;
+        mut i: i32 = 0;
+        while (i < cnt) {
+            let j: i32 = (i + 1) % cnt;
+            let ax: f32 = sp_wpoly_get_x(wp, i);
+            let ay: f32 = sp_wpoly_get_y(wp, i);
+            let bx: f32 = sp_wpoly_get_x(wp, j);
+            let by: f32 = sp_wpoly_get_y(wp, j);
+            let sx: f32 = bx - ax;
+            let sy: f32 = by - ay;
+            let denom: f32 = rx * sy - ry * sx;
+            if (sp_abs_f32(denom) > sp_epsilon()) {
+                let qpx: f32 = ax - ox;
+                let qpy: f32 = ay - oy;
+                let t: f32 = (qpx * sy - qpy * sx) / denom;
+                let u: f32 = (qpx * ry - qpy * rx) / denom;
+                if (t >= (0.0 as f32) && t <= (1.0 as f32) && u >= (0.0 as f32) && u <= (1.0 as f32)) {
+                    if (t < best_t) {
+                        best_t = t;
+                        let slen: f32 = sp_sqrt(sx * sx + sy * sy);
+                        if (slen > sp_epsilon()) {
+                            mut enx: f32 = -sy / slen;
+                            mut eny: f32 = sx / slen;
+                            if ((enx * rx + eny * ry) > (0.0 as f32)) {
+                                enx = -enx; eny = -eny;
+                            }
+                            best_nx = enx;
+                            best_ny = eny;
+                        }
+                        found = true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if (!found) { return false; }
+        (*out_hit).hit = true;
+        (*out_hit).fraction = best_t;
+        (*out_hit).point_x = ox + rx * best_t;
+        (*out_hit).point_y = oy + ry * best_t;
+        (*out_hit).normal_x = best_nx;
+        (*out_hit).normal_y = best_ny;
+        return true;
+    }
+}
+
+fn sp_ray_vs_body(q: *SpRayQuery, bp: *SpRigidBody2D, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        let dlen: f32 = sp_sqrt((*q).dx * (*q).dx + (*q).dy * (*q).dy);
+        if (dlen <= sp_epsilon() || (*q).max_dist <= (0.0 as f32)) { return false; }
+        let rx: f32 = ((*q).dx / dlen) * (*q).max_dist;
+        let ry: f32 = ((*q).dy / dlen) * (*q).max_dist;
+        let k: i32 = (*bp).shape.kind;
+
+        mut ok: bool = false;
+        if (k == sp_col_shape_aabb()) {
+            ok = sp_ray_vs_aabb((*q).ox, (*q).oy, rx, ry, &((*bp).aabb), out_hit);
+        } else if (k == sp_col_shape_circle()) {
+            let wc: SpVec2 = sp_shape_world_center(&((*bp).shape), (*bp).x, (*bp).y, (*bp).rotation);
+            mut c = SpCircle { x: wc.x, y: wc.y, radius: (*bp).shape.radius };
+            ok = sp_ray_vs_circle((*q).ox, (*q).oy, rx, ry, &c, out_hit);
+        } else if (k == sp_col_shape_obb() || k == sp_col_shape_polygon()) {
+            mut wp = SpWorldPoly {
+                count: 0,
+                vx0: 0.0 as f32, vx1: 0.0 as f32, vx2: 0.0 as f32, vx3: 0.0 as f32,
+                vx4: 0.0 as f32, vx5: 0.0 as f32, vx6: 0.0 as f32, vx7: 0.0 as f32,
+                vy0: 0.0 as f32, vy1: 0.0 as f32, vy2: 0.0 as f32, vy3: 0.0 as f32,
+                vy4: 0.0 as f32, vy5: 0.0 as f32, vy6: 0.0 as f32, vy7: 0.0 as f32,
+                cx: 0.0 as f32, cy: 0.0 as f32,
+            };
+            mut pair = SpBodyShapePair { shape: &((*bp).shape), x: (*bp).x, y: (*bp).y, rot: (*bp).rotation };
+            if (sp_extract_world_poly(&pair, &wp)) {
+                ok = sp_ray_vs_poly((*q).ox, (*q).oy, rx, ry, &wp, out_hit);
+            }
+        } else {
+            ok = sp_ray_vs_aabb((*q).ox, (*q).oy, rx, ry, &((*bp).aabb), out_hit);
+        }
+
+        if (ok) {
+            (*out_hit).body_index = (*bp).index;
+            (*out_hit).body_gen = (*bp).generation;
+            (*out_hit).distance = (*out_hit).fraction * (*q).max_dist;
+        }
+        return ok;
+    }
+}
+
+fn sp_phys_raycast(w: *SpPhysicsWorld, q: *SpRayQuery, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (q as i64) == (0 as i64) || (out_hit as i64) == (0 as i64)) {
+            return false;
+        }
+        let dlen: f32 = sp_sqrt((*q).dx * (*q).dx + (*q).dy * (*q).dy);
+        if (dlen <= sp_epsilon() || (*q).max_dist <= (0.0 as f32)) {
+            (*out_hit).hit = false;
+            return false;
+        }
+        let ex: f32 = (*q).ox + ((*q).dx / dlen) * (*q).max_dist;
+        let ey: f32 = (*q).oy + ((*q).dy / dlen) * (*q).max_dist;
+        mut rbox = SpAABB {
+            min_x: sp_min_f32((*q).ox, ex), min_y: sp_min_f32((*q).oy, ey),
+            max_x: sp_max_f32((*q).ox, ex), max_y: sp_max_f32((*q).oy, ey),
+        };
+        mut qout = SpHashQueryOut { ids: (*w).query_buf, max_out: (*w).query_cap };
+        let cand_cnt: i32 = sp_spatial_hash_query((*w).broadphase, &rbox, &qout);
+
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        mut best: SpRaycastHit = sp_raycast_hit_empty();
+        mut any_hit: bool = false;
+
+        mut h: i32 = 0;
+        while (h < cand_cnt) {
+            let idx: i32 = *(((((*w).query_buf) as i64) + ((h * 4) as i64)) as *i32);
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((idx as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active) {
+                if (((*q).include_triggers || !(*bp).is_trigger) && (((*q).layer_mask & (1 << (*bp).layer)) != 0)) {
+                    mut cur: SpRaycastHit = sp_raycast_hit_empty();
+                    if (sp_ray_vs_body(q, bp, &cur)) {
+                        if (!any_hit || cur.fraction < best.fraction) {
+                            memcpy((&best) as *void, (&cur) as *void, sizeof(SpRaycastHit) as i64);
+                            any_hit = true;
+                        }
+                    }
+                }
+            }
+            h = h + 1;
+        }
+
+        memcpy(out_hit as *void, (&best) as *void, sizeof(SpRaycastHit) as i64);
+        return any_hit;
+    }
+}
+
+fn sp_phys_raycast_all(w: *SpPhysicsWorld, q: *SpRayQuery, out_list: *SpQueryHitList): i32 {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (q as i64) == (0 as i64) || (out_list as i64) == (0 as i64)) {
+            return 0;
+        }
+        let dlen: f32 = sp_sqrt((*q).dx * (*q).dx + (*q).dy * (*q).dy);
+        if (dlen <= sp_epsilon() || (*q).max_dist <= (0.0 as f32)) { return 0; }
+        let ex: f32 = (*q).ox + ((*q).dx / dlen) * (*q).max_dist;
+        let ey: f32 = (*q).oy + ((*q).dy / dlen) * (*q).max_dist;
+        mut rbox = SpAABB {
+            min_x: sp_min_f32((*q).ox, ex), min_y: sp_min_f32((*q).oy, ey),
+            max_x: sp_max_f32((*q).ox, ex), max_y: sp_max_f32((*q).oy, ey),
+        };
+        mut qout = SpHashQueryOut { ids: (*w).query_buf, max_out: (*w).query_cap };
+        let cand_cnt: i32 = sp_spatial_hash_query((*w).broadphase, &rbox, &qout);
+
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        let hsz: i64 = sizeof(SpRaycastHit) as i64;
+        mut count: i32 = 0;
+
+        mut h: i32 = 0;
+        while (h < cand_cnt && count < (*out_list).max_hits) {
+            let idx: i32 = *(((((*w).query_buf) as i64) + ((h * 4) as i64)) as *i32);
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((idx as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active) {
+                if (((*q).include_triggers || !(*bp).is_trigger) && (((*q).layer_mask & (1 << (*bp).layer)) != 0)) {
+                    mut cur: SpRaycastHit = sp_raycast_hit_empty();
+                    if (sp_ray_vs_body(q, bp, &cur)) {
+                        let dst: *void = (((*out_list).hits as i64) + ((count as i64) * hsz)) as *void;
+                        memcpy(dst, (&cur) as *void, hsz);
+                        count = count + 1;
+                    }
+                }
+            }
+            h = h + 1;
+        }
+
+        // Insertion sort ascending by fraction
+        mut i: i32 = 1;
+        while (i < count) {
+            mut key: SpRaycastHit = sp_raycast_hit_empty();
+            let pi: *void = (((*out_list).hits as i64) + ((i as i64) * hsz)) as *void;
+            memcpy((&key) as *void, pi, hsz);
+            mut j: i32 = i - 1;
+            while (j >= 0) {
+                let pj: *SpRaycastHit = (((*out_list).hits as i64) + ((j as i64) * hsz)) as *SpRaycastHit;
+                if ((*pj).fraction > key.fraction) {
+                    let pnext: *void = (((*out_list).hits as i64) + (((j + 1) as i64) * hsz)) as *void;
+                    memcpy(pnext, pj as *void, hsz);
+                    j = j - 1;
+                } else {
+                    break;
+                }
+            }
+            let pdst: *void = (((*out_list).hits as i64) + (((j + 1) as i64) * hsz)) as *void;
+            memcpy(pdst, (&key) as *void, hsz);
+            i = i + 1;
+        }
+        return count;
+    }
+}
+
+fn sp_phys_point_query(w: *SpPhysicsWorld, q: *SpPointQuery, out_list: *SpQueryBodyList): i32 {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (q as i64) == (0 as i64) || (out_list as i64) == (0 as i64)) {
+            return 0;
+        }
+        mut pt_shape: SpShape2D = sp_shape_make_circle(0.5 as f32);
+        mut ov = SpOverlapQuery {
+            shape: &pt_shape, x: (*q).x, y: (*q).y, rot: 0.0 as f32,
+            layer_mask: (*q).layer_mask, include_triggers: (*q).include_triggers,
+        };
+        return sp_phys_overlap_shape(w, &ov, out_list);
+    }
+}
+
+fn sp_phys_overlap_shape(w: *SpPhysicsWorld, q: *SpOverlapQuery, out_list: *SpQueryBodyList): i32 {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (q as i64) == (0 as i64) || (out_list as i64) == (0 as i64)) {
+            return 0;
+        }
+        mut pose = SpPose2D { x: (*q).x, y: (*q).y, rot: (*q).rot };
+        mut qbox: SpAABB = sp_shape_compute_aabb((*q).shape, &pose);
+        mut qout = SpHashQueryOut { ids: (*w).query_buf, max_out: (*w).query_cap };
+        let cand_cnt: i32 = sp_spatial_hash_query((*w).broadphase, &qbox, &qout);
+
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        let isz: i64 = sizeof(SpBodyId) as i64;
+        mut qa = SpBodyShapePair { shape: (*q).shape, x: (*q).x, y: (*q).y, rot: (*q).rot };
+        mut count: i32 = 0;
+
+        mut h: i32 = 0;
+        while (h < cand_cnt && count < (*out_list).max_out) {
+            let idx: i32 = *(((((*w).query_buf) as i64) + ((h * 4) as i64)) as *i32);
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((idx as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active) {
+                if (((*q).include_triggers || !(*bp).is_trigger) && (((*q).layer_mask & (1 << (*bp).layer)) != 0)) {
+                    mut pb = SpBodyShapePair { shape: &((*bp).shape), x: (*bp).x, y: (*bp).y, rot: (*bp).rotation };
+                    mut man: SpContactManifold = sp_manifold_empty();
+                    if (sp_collide_pairs(&qa, &pb, &man)) {
+                        let bid = SpBodyId { index: (*bp).index, generation: (*bp).generation };
+                        let dst: *void = (((*out_list).ids as i64) + ((count as i64) * isz)) as *void;
+                        memcpy(dst, (&bid) as *void, isz);
+                        count = count + 1;
+                    }
+                }
+            }
+            h = h + 1;
+        }
+        return count;
+    }
+}
+
+fn sp_phys_closest_point(w: *SpPhysicsWorld, q: *SpPointQuery, out_hit: *SpRaycastHit): bool {
+    unsafe {
+        if ((w as i64) == (0 as i64) || (q as i64) == (0 as i64) || (out_hit as i64) == (0 as i64)) {
+            return false;
+        }
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        mut best_d2: f32 = 100000000.0 as f32;
+        mut found: bool = false;
+        mut best: SpRaycastHit = sp_raycast_hit_empty();
+
+        mut i: i32 = 0;
+        while (i < (*w).body_cap) {
+            let bp: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+            if ((*bp).used && (*bp).active) {
+                if (((*q).include_triggers || !(*bp).is_trigger) && (((*q).layer_mask & (1 << (*bp).layer)) != 0)) {
+                    mut cp_x: f32 = (*q).x;
+                    mut cp_y: f32 = (*q).y;
+                    if ((*bp).shape.kind == sp_col_shape_circle()) {
+                        let wc: SpVec2 = sp_shape_world_center(&((*bp).shape), (*bp).x, (*bp).y, (*bp).rotation);
+                        let dx: f32 = (*q).x - wc.x;
+                        let dy: f32 = (*q).y - wc.y;
+                        let d: f32 = sp_sqrt(dx * dx + dy * dy);
+                        if (d > sp_epsilon()) {
+                            cp_x = wc.x + (dx / d) * (*bp).shape.radius;
+                            cp_y = wc.y + (dy / d) * (*bp).shape.radius;
+                        } else {
+                            cp_x = wc.x + (*bp).shape.radius;
+                            cp_y = wc.y;
+                        }
+                    } else {
+                        let bnds = SpBounds {
+                            min_x: (*bp).aabb.min_x, min_y: (*bp).aabb.min_y,
+                            max_x: (*bp).aabb.max_x, max_y: (*bp).aabb.max_y,
+                        };
+                        let cp: SpVec2 = sp_bounds_closest_point(bnds, (*q).x, (*q).y);
+                        cp_x = cp.x;
+                        cp_y = cp.y;
+                    }
+                    let ddx: f32 = cp_x - (*q).x;
+                    let ddy: f32 = cp_y - (*q).y;
+                    let d2: f32 = ddx * ddx + ddy * ddy;
+                    if (!found || d2 < best_d2) {
+                        best_d2 = d2;
+                        found = true;
+                        best.hit = true;
+                        best.body_index = (*bp).index;
+                        best.body_gen = (*bp).generation;
+                        best.point_x = cp_x;
+                        best.point_y = cp_y;
+                        best.distance = sp_sqrt(d2);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        memcpy(out_hit as *void, (&best) as *void, sizeof(SpRaycastHit) as i64);
+        return found;
+    }
+}
+
+// Swept AABB Continuous Collision Detection (Minkowski sum + raycast)
+fn sp_phys_sweep_aabb(mover: *SpAABB, disp: *SpVec2, target: *SpAABB, out_res: *SpSweepResult): bool {
+    unsafe {
+        if ((mover as i64) == (0 as i64) || (disp as i64) == (0 as i64) || (target as i64) == (0 as i64) || (out_res as i64) == (0 as i64)) {
+            return false;
+        }
+        let m_cx: f32 = ((*mover).min_x + (*mover).max_x) * (0.5 as f32);
+        let m_cy: f32 = ((*mover).min_y + (*mover).max_y) * (0.5 as f32);
+        let m_hw: f32 = ((*mover).max_x - (*mover).min_x) * (0.5 as f32);
+        let m_hh: f32 = ((*mover).max_y - (*mover).min_y) * (0.5 as f32);
+
+        mut expanded = SpAABB {
+            min_x: (*target).min_x - m_hw, min_y: (*target).min_y - m_hh,
+            max_x: (*target).max_x + m_hw, max_y: (*target).max_y + m_hh,
+        };
+        mut rhit: SpRaycastHit = sp_raycast_hit_empty();
+        if (!sp_ray_vs_aabb(m_cx, m_cy, (*disp).x, (*disp).y, &expanded, &rhit)) {
+            (*out_res).hit = false;
+            (*out_res).toi = 1.0 as f32;
+            return false;
+        }
+        (*out_res).hit = true;
+        (*out_res).toi = rhit.fraction;
+        (*out_res).normal_x = rhit.normal_x;
+        (*out_res).normal_y = rhit.normal_y;
+        return true;
+    }
+}
+
+// Sweeps a fast-moving body over dt, clamping position at earliest Time-of-Impact
+fn sp_phys_ccd_step_body(w: *SpPhysicsWorld, id: SpBodyId, dt: f32): bool {
+    let bp: *SpRigidBody2D = sp_phys_get_body(w, id);
+    unsafe {
+        if ((bp as i64) == (0 as i64) || dt <= (0.0 as f32)) { return false; }
+        sp_phys_body_sync_aabb(bp);
+        mut disp = SpVec2 { x: (*bp).vel_x * dt, y: (*bp).vel_y * dt };
+
+        let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+        mut best_toi: f32 = 1.0 as f32;
+        mut best_nx: f32 = 0.0 as f32;
+        mut best_ny: f32 = 0.0 as f32;
+        mut hit_any: bool = false;
+
+        mut i: i32 = 0;
+        while (i < (*w).body_cap) {
+            if (i != id.index) {
+                let other: *SpRigidBody2D = (((*w).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+                if ((*other).used && (*other).active && !(*other).is_trigger && sp_phys_layers_can_collide(w, bp, other)) {
+                    mut sres = SpSweepResult { hit: false, toi: 1.0 as f32, normal_x: 0.0 as f32, normal_y: 0.0 as f32 };
+                    if (sp_phys_sweep_aabb(&((*bp).aabb), &disp, &((*other).aabb), &sres)) {
+                        if (sres.toi < best_toi) {
+                            best_toi = sres.toi;
+                            best_nx = sres.normal_x;
+                            best_ny = sres.normal_y;
+                            hit_any = true;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+
+        mut safe_toi: f32 = best_toi;
+        if (hit_any) {
+            safe_toi = sp_max_f32(0.0 as f32, best_toi - (0.001 as f32));
+        }
+        (*bp).x = (*bp).x + disp.x * safe_toi;
+        (*bp).y = (*bp).y + disp.y * safe_toi;
+        sp_phys_body_sync_aabb(bp);
+
+        if (hit_any) {
+            // Slide/stop normal component
+            let vn: f32 = (*bp).vel_x * best_nx + (*bp).vel_y * best_ny;
+            if (vn < (0.0 as f32)) {
+                (*bp).vel_x = (*bp).vel_x - vn * best_nx;
+                (*bp).vel_y = (*bp).vel_y - vn * best_ny;
+            }
+        }
+        return hit_any;
+    }
+}

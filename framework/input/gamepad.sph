@@ -1,0 +1,92 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Gamepad / Joystick Platform Backend
+// Polls up to 4 controllers via WinMM joyGetPosEx with deadzone filtering,
+// normalized thumbsticks (-1..+1), triggers (0..1), and button bitmasks.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../platform/win32_ffi.sph";
+
+struct SpGamepadState {
+    connected: bool,
+    buttons: i32,
+    prev_buttons: i32,
+    lx: f32,
+    ly: f32,
+    rx: f32,
+    ry: f32,
+    lt: f32,
+    rt: f32,
+    deadzone: f32,
+}
+
+fn sp_gamepad_empty(): SpGamepadState {
+    return SpGamepadState {
+        connected: false,
+        buttons: 0, prev_buttons: 0,
+        lx: 0.0 as f32, ly: 0.0 as f32,
+        rx: 0.0 as f32, ry: 0.0 as f32,
+        lt: 0.0 as f32, rt: 0.0 as f32,
+        deadzone: 0.15 as f32,
+    };
+}
+
+fn sp_gamepad_apply_deadzone(raw_0_65535: i32, deadzone: f32): f32 {
+    let norm: f32 = ((raw_0_65535 as f32) - (32767.5 as f32)) / (32767.5 as f32);
+    let clamped: f32 = sp_clamp_f32(norm, -1.0 as f32, 1.0 as f32);
+    let av: f32 = sp_abs_f32(clamped);
+    if (av <= deadzone) { return 0.0 as f32; }
+    let scaled: f32 = (av - deadzone) / sp_max_f32((1.0 as f32) - deadzone, 0.001 as f32);
+    if (clamped < (0.0 as f32)) { return -scaled; }
+    return scaled;
+}
+
+fn sp_gamepad_poll(pad: *SpGamepadState, pad_idx: i32): void {
+    unsafe {
+        if ((pad as i64) == (0 as i64) || pad_idx < 0 || pad_idx >= 4) { return; }
+        (*pad).prev_buttons = (*pad).buttons;
+
+        // JOYINFOEX = 52 bytes (13 x i32):
+        // [0] dwSize = 52, [1] dwFlags = 255 (JOY_RETURNALL)
+        // [2..7] dwXpos..dwVpos, [8] dwButtons, [9] dwButtonNumber, [10] dwPOV
+        mut jix: [i32; 13] = [52, 255, 32767, 32767, 32767, 32767, 32767, 32767, 0, 0, 0, 0, 0];
+        let res: i32 = joyGetPosEx(pad_idx, (&jix[0]) as *void);
+        if (res != 0) {
+            (*pad).connected = false;
+            (*pad).buttons = 0;
+            (*pad).lx = 0.0 as f32; (*pad).ly = 0.0 as f32;
+            (*pad).rx = 0.0 as f32; (*pad).ry = 0.0 as f32;
+            (*pad).lt = 0.0 as f32; (*pad).rt = 0.0 as f32;
+            return;
+        }
+        (*pad).connected = true;
+        (*pad).buttons = jix[8];
+        let dz: f32 = (*pad).deadzone;
+        (*pad).lx = sp_gamepad_apply_deadzone(jix[2], dz);
+        (*pad).ly = sp_gamepad_apply_deadzone(jix[3], dz);
+        (*pad).rx = sp_gamepad_apply_deadzone(jix[5], dz);
+        (*pad).ry = sp_gamepad_apply_deadzone(jix[6], dz);
+        let z_norm: f32 = sp_gamepad_apply_deadzone(jix[4], 0.05 as f32);
+        if (z_norm > (0.0 as f32)) { (*pad).lt = z_norm; (*pad).rt = 0.0 as f32; }
+        else { (*pad).lt = 0.0 as f32; (*pad).rt = -z_norm; }
+    }
+}
+
+fn sp_gamepad_is_down(pad: *SpGamepadState, btn_idx: i32): bool {
+    unsafe {
+        if ((pad as i64) == (0 as i64) || !(*pad).connected || btn_idx < 0 || btn_idx >= 32) { return false; }
+        return ((*pad).buttons & (1 << btn_idx)) != 0;
+    }
+}
+
+fn sp_gamepad_just_pressed(pad: *SpGamepadState, btn_idx: i32): bool {
+    unsafe {
+        if ((pad as i64) == (0 as i64) || !(*pad).connected || btn_idx < 0 || btn_idx >= 32) { return false; }
+        let mask: i32 = 1 << btn_idx;
+        return (((*pad).buttons & mask) != 0) && (((*pad).prev_buttons & mask) == 0);
+    }
+}
+

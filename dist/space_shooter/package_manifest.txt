@@ -1,0 +1,7 @@
+package=space_shooter
+version=1.0.0
+entry=games/space_shooter/main.sph
+opt=-O0
+debug_symbols=False
+exe_bytes=1008640
+icon_present=True

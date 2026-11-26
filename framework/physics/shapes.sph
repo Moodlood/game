@@ -1,0 +1,226 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - 2D Collision Shapes
+// Supports AABB, Circle, OBB, Capsule, and ConvexPolygon (up to 8 vertices)
+// using flat scalar fields for sphc v0.2.2 ABI and memcpy safety.
+// ============================================================================
+
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "aabb.sph";
+
+fn sp_col_shape_aabb(): i32     { return 0; }
+fn sp_col_shape_circle(): i32   { return 1; }
+fn sp_col_shape_obb(): i32      { return 2; }
+fn sp_col_shape_capsule(): i32  { return 3; }
+fn sp_col_shape_polygon(): i32  { return 4; }
+
+struct SpShape2D {
+    kind: i32,
+    offset_x: f32,
+    offset_y: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+    cap_half_len: f32,
+    vert_count: i32,
+    vx0: f32, vx1: f32, vx2: f32, vx3: f32, vx4: f32, vx5: f32, vx6: f32, vx7: f32,
+    vy0: f32, vy1: f32, vy2: f32, vy3: f32, vy4: f32, vy5: f32, vy6: f32, vy7: f32,
+}
+
+fn sp_shape_empty(): SpShape2D {
+    return SpShape2D {
+        kind: sp_col_shape_aabb(),
+        offset_x: 0.0 as f32, offset_y: 0.0 as f32,
+        half_w: 8.0 as f32, half_h: 8.0 as f32,
+        radius: 8.0 as f32, cap_half_len: 8.0 as f32,
+        vert_count: 0,
+        vx0: 0.0 as f32, vx1: 0.0 as f32, vx2: 0.0 as f32, vx3: 0.0 as f32,
+        vx4: 0.0 as f32, vx5: 0.0 as f32, vx6: 0.0 as f32, vx7: 0.0 as f32,
+        vy0: 0.0 as f32, vy1: 0.0 as f32, vy2: 0.0 as f32, vy3: 0.0 as f32,
+        vy4: 0.0 as f32, vy5: 0.0 as f32, vy6: 0.0 as f32, vy7: 0.0 as f32,
+    };
+}
+
+fn sp_shape_make_aabb(half_w: f32, half_h: f32): SpShape2D {
+    mut s: SpShape2D = sp_shape_empty();
+    s.kind = sp_col_shape_aabb();
+    s.half_w = sp_max_f32(0.5 as f32, half_w);
+    s.half_h = sp_max_f32(0.5 as f32, half_h);
+    return s;
+}
+
+fn sp_shape_make_circle(radius: f32): SpShape2D {
+    mut s: SpShape2D = sp_shape_empty();
+    s.kind = sp_col_shape_circle();
+    s.radius = sp_max_f32(0.5 as f32, radius);
+    return s;
+}
+
+fn sp_shape_make_obb(half_w: f32, half_h: f32): SpShape2D {
+    mut s: SpShape2D = sp_shape_empty();
+    s.kind = sp_col_shape_obb();
+    s.half_w = sp_max_f32(0.5 as f32, half_w);
+    s.half_h = sp_max_f32(0.5 as f32, half_h);
+    return s;
+}
+
+fn sp_shape_make_capsule(radius: f32, half_len: f32): SpShape2D {
+    mut s: SpShape2D = sp_shape_empty();
+    s.kind = sp_col_shape_capsule();
+    s.radius = sp_max_f32(0.5 as f32, radius);
+    s.cap_half_len = sp_max_f32(0.0 as f32, half_len);
+    return s;
+}
+
+fn sp_shape_make_polygon(): SpShape2D {
+    mut s: SpShape2D = sp_shape_empty();
+    s.kind = sp_col_shape_polygon();
+    s.vert_count = 0;
+    return s;
+}
+
+fn sp_shape_poly_add_vertex(&s: SpShape2D, x: f32, y: f32): bool {
+    if (s.vert_count >= 8) { return false; }
+    let idx: i32 = s.vert_count;
+    if (idx == 0) { s.vx0 = x; s.vy0 = y; }
+    else if (idx == 1) { s.vx1 = x; s.vy1 = y; }
+    else if (idx == 2) { s.vx2 = x; s.vy2 = y; }
+    else if (idx == 3) { s.vx3 = x; s.vy3 = y; }
+    else if (idx == 4) { s.vx4 = x; s.vy4 = y; }
+    else if (idx == 5) { s.vx5 = x; s.vy5 = y; }
+    else if (idx == 6) { s.vx6 = x; s.vy6 = y; }
+    else if (idx == 7) { s.vx7 = x; s.vy7 = y; }
+    s.vert_count = idx + 1;
+    return true;
+}
+
+fn sp_shape_poly_get_x(s: *SpShape2D, idx: i32): f32 {
+    unsafe {
+        if (idx == 0) { return (*s).vx0; }
+        if (idx == 1) { return (*s).vx1; }
+        if (idx == 2) { return (*s).vx2; }
+        if (idx == 3) { return (*s).vx3; }
+        if (idx == 4) { return (*s).vx4; }
+        if (idx == 5) { return (*s).vx5; }
+        if (idx == 6) { return (*s).vx6; }
+        return (*s).vx7;
+    }
+}
+
+fn sp_shape_poly_get_y(s: *SpShape2D, idx: i32): f32 {
+    unsafe {
+        if (idx == 0) { return (*s).vy0; }
+        if (idx == 1) { return (*s).vy1; }
+        if (idx == 2) { return (*s).vy2; }
+        if (idx == 3) { return (*s).vy3; }
+        if (idx == 4) { return (*s).vy4; }
+        if (idx == 5) { return (*s).vy5; }
+        if (idx == 6) { return (*s).vy6; }
+        return (*s).vy7;
+    }
+}
+
+fn sp_shape_world_center(s: *SpShape2D, pos_x: f32, pos_y: f32, rot: f32): SpVec2 {
+    unsafe {
+        let ox: f32 = (*s).offset_x;
+        let oy: f32 = (*s).offset_y;
+        if (sp_abs_f32(rot) < (0.0001 as f32)) {
+            return SpVec2 { x: pos_x + ox, y: pos_y + oy };
+        }
+        let c: f32 = sp_cos(rot);
+        let sn: f32 = sp_sin(rot);
+        return SpVec2 {
+            x: pos_x + (ox * c - oy * sn),
+            y: pos_y + (ox * sn + oy * c),
+        };
+    }
+}
+
+fn sp_shape_compute_inertia(s: *SpShape2D, mass: f32): f32 {
+    if (mass <= (0.0 as f32)) { return 0.0 as f32; }
+    unsafe {
+        if ((*s).kind == sp_col_shape_circle()) {
+            return (0.5 as f32) * mass * (*s).radius * (*s).radius;
+        }
+        if ((*s).kind == sp_col_shape_capsule()) {
+            let r: f32 = (*s).radius;
+            let h: f32 = (*s).cap_half_len * (2.0 as f32);
+            return mass * (((r * r) * (0.5 as f32)) + ((h * h) / (12.0 as f32)));
+        }
+        let w: f32 = (*s).half_w * (2.0 as f32);
+        let h: f32 = (*s).half_h * (2.0 as f32);
+        return (mass * (w * w + h * h)) / (12.0 as f32);
+    }
+}
+
+struct SpPose2D {
+    x: f32,
+    y: f32,
+    rot: f32,
+}
+
+fn sp_shape_compute_aabb(s: *SpShape2D, pose: *SpPose2D): SpAABB {
+    unsafe {
+        let wc: SpVec2 = sp_shape_world_center(s, (*pose).x, (*pose).y, (*pose).rot);
+        let k: i32 = (*s).kind;
+        if (k == sp_col_shape_aabb()) {
+            return SpAABB {
+                min_x: wc.x - (*s).half_w, min_y: wc.y - (*s).half_h,
+                max_x: wc.x + (*s).half_w, max_y: wc.y + (*s).half_h,
+            };
+        }
+        if (k == sp_col_shape_circle()) {
+            return SpAABB {
+                min_x: wc.x - (*s).radius, min_y: wc.y - (*s).radius,
+                max_x: wc.x + (*s).radius, max_y: wc.y + (*s).radius,
+            };
+        }
+        if (k == sp_col_shape_obb()) {
+            let ac: f32 = sp_abs_f32(sp_cos((*pose).rot));
+            let asn: f32 = sp_abs_f32(sp_sin((*pose).rot));
+            let ex: f32 = (*s).half_w * ac + (*s).half_h * asn;
+            let ey: f32 = (*s).half_w * asn + (*s).half_h * ac;
+            return SpAABB {
+                min_x: wc.x - ex, min_y: wc.y - ey,
+                max_x: wc.x + ex, max_y: wc.y + ey,
+            };
+        }
+        if (k == sp_col_shape_capsule()) {
+            let sn: f32 = sp_abs_f32(sp_sin((*pose).rot));
+            let cs: f32 = sp_abs_f32(sp_cos((*pose).rot));
+            let ex: f32 = (*s).cap_half_len * sn + (*s).radius;
+            let ey: f32 = (*s).cap_half_len * cs + (*s).radius;
+            return SpAABB {
+                min_x: wc.x - ex, min_y: wc.y - ey,
+                max_x: wc.x + ex, max_y: wc.y + ey,
+            };
+        }
+        // ConvexPolygon
+        let vc: i32 = (*s).vert_count;
+        if (vc <= 0) {
+            return SpAABB { min_x: wc.x, min_y: wc.y, max_x: wc.x, max_y: wc.y };
+        }
+        let c: f32 = sp_cos((*pose).rot);
+        let sn: f32 = sp_sin((*pose).rot);
+        mut min_x: f32 = 10000000.0 as f32;
+        mut min_y: f32 = 10000000.0 as f32;
+        mut max_x: f32 = -10000000.0 as f32;
+        mut max_y: f32 = -10000000.0 as f32;
+        mut i: i32 = 0;
+        while (i < vc) {
+            let lx: f32 = sp_shape_poly_get_x(s, i);
+            let ly: f32 = sp_shape_poly_get_y(s, i);
+            let wx: f32 = wc.x + (lx * c - ly * sn);
+            let wy: f32 = wc.y + (lx * sn + ly * c);
+            if (wx < min_x) { min_x = wx; }
+            if (wy < min_y) { min_y = wy; }
+            if (wx > max_x) { max_x = wx; }
+            if (wy > max_y) { max_y = wy; }
+            i = i + 1;
+        }
+        return SpAABB { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y };
+    }
+}
+

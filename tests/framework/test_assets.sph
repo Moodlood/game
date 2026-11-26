@@ -1,0 +1,259 @@
+<?php
+
+// ============================================================================
+// Phase 5 Test: Asset & Resource Management (v0.4.0)
+// Tests: SpByteBuf/SpByteReader (null-byte safe), BMP/TGA/PNG/WAV decoders,
+// SpBitmapFont, SpSpriteSheetAsset, SpAnimDefAsset, SpAssetManager
+// (dedup, refcounts, dependency edges, placeholders, hot-reload), zero leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+fn push_u16_le(b: *SpByteBuf, v: i32): void {
+    sp_byte_buf_append_u8(b, v & 255);
+    sp_byte_buf_append_u8(b, (v >> 8) & 255);
+}
+
+fn push_u32_le(b: *SpByteBuf, v: i32): void {
+    sp_byte_buf_append_u8(b, v & 255);
+    sp_byte_buf_append_u8(b, (v >> 8) & 255);
+    sp_byte_buf_append_u8(b, (v >> 16) & 255);
+    sp_byte_buf_append_u8(b, (v >> 24) & 255);
+}
+
+fn push_u32_be(b: *SpByteBuf, v: i32): void {
+    sp_byte_buf_append_u8(b, (v >> 24) & 255);
+    sp_byte_buf_append_u8(b, (v >> 16) & 255);
+    sp_byte_buf_append_u8(b, (v >> 8) & 255);
+    sp_byte_buf_append_u8(b, v & 255);
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    // 1. Null-byte-safe SpByteBuf & SpByteReader
+    mut b0: SpByteBuf = sp_byte_buf_create(16 as i64);
+    sp_byte_buf_append_u8(&b0, 65);
+    sp_byte_buf_append_u8(&b0, 0);
+    sp_byte_buf_append_u8(&b0, 255);
+    sp_byte_buf_append_u8(&b0, 42);
+    assert_true(b0.len == (4 as i64), "FAIL: SpByteBuf len", fails);
+    mut r0: SpByteReader = sp_byte_reader_make(&b0);
+    assert_true(sp_br_u8(&r0) == 65 && sp_br_u8(&r0) == 0 && sp_br_u8(&r0) == 255, "FAIL: SpByteReader null byte", fails);
+    sp_byte_buf_destroy(b0);
+
+    // 2. BMP 32-bit Encode & Decode Round-Trip
+    let bmp_path: string = "bin/tests/tmp_test_asset.bmp";
+    unsafe {
+        let px: *i32 = sph_alloc((4 as i64) * (4 as i64)) as *i32;
+        *(((px as i64) + (0 as i64)) as *i32) = sp_pack_argb(255, 255, 0, 0);
+        *(((px as i64) + (4 as i64)) as *i32) = sp_pack_argb(255, 0, 255, 0);
+        *(((px as i64) + (8 as i64)) as *i32) = sp_pack_argb(255, 0, 0, 255);
+        *(((px as i64) + (12 as i64)) as *i32) = sp_pack_argb(128, 255, 255, 255);
+        assert_true(sp_encode_bmp_file(bmp_path, 2, 2, px), "FAIL: sp_encode_bmp_file", fails);
+        sph_free(px as *void);
+
+        mut img_bmp: SpDecodedImage = sp_decode_image_file(bmp_path);
+        assert_true(img_bmp.valid && img_bmp.width == 2 && img_bmp.height == 2, "FAIL: BMP decode dims", fails);
+        let p0: i32 = *(((img_bmp.pixels as i64) + (0 as i64)) as *i32);
+        let p3: i32 = *(((img_bmp.pixels as i64) + (12 as i64)) as *i32);
+        assert_true(sp_color_eq(p0, sp_pack_argb(255, 255, 0, 0)), "FAIL: BMP pixel 0", fails);
+        assert_true(sp_color_eq(p3, sp_pack_argb(128, 255, 255, 255)), "FAIL: BMP pixel 3", fails);
+        sp_decoded_image_free(img_bmp);
+    }
+
+    // 3. TGA RLE Type 10 (2x1 top-down 32-bit BGRA)
+    mut tga_buf: SpByteBuf = sp_byte_buf_create(64 as i64);
+    sp_byte_buf_append_u8(&tga_buf, 0);  // id_len
+    sp_byte_buf_append_u8(&tga_buf, 0);  // cmap
+    sp_byte_buf_append_u8(&tga_buf, 10); // RLE truecolor
+    mut k: i32 = 0;
+    while (k < 9) { sp_byte_buf_append_u8(&tga_buf, 0); k = k + 1; }
+    push_u16_le(&tga_buf, 2);
+    push_u16_le(&tga_buf, 1);
+    sp_byte_buf_append_u8(&tga_buf, 32);
+    sp_byte_buf_append_u8(&tga_buf, 32); // top-down
+    // RLE packet: 2 pixels of (B=10, G=20, R=30, A=255)
+    sp_byte_buf_append_u8(&tga_buf, 129); // 0x80 | (2-1)
+    sp_byte_buf_append_u8(&tga_buf, 10);
+    sp_byte_buf_append_u8(&tga_buf, 20);
+    sp_byte_buf_append_u8(&tga_buf, 30);
+    sp_byte_buf_append_u8(&tga_buf, 255);
+    mut img_tga: SpDecodedImage = sp_decode_tga(&tga_buf);
+    unsafe {
+        assert_true(img_tga.valid && img_tga.width == 2 && img_tga.height == 1, "FAIL: TGA decode dims", fails);
+        let tp1: i32 = *(((img_tga.pixels as i64) + (4 as i64)) as *i32);
+        assert_true(sp_color_eq(tp1, sp_pack_argb(255, 30, 20, 10)), "FAIL: TGA RLE pixel", fails);
+    }
+    sp_decoded_image_free(img_tga);
+    sp_byte_buf_destroy(tga_buf);
+
+    // 4. PNG Decode (2x1 RGBA, zlib stored block, Sub filter on pixel 1)
+    mut png_buf: SpByteBuf = sp_byte_buf_create(128 as i64);
+    // Signature: 137 80 78 71 13 10 26 10
+    sp_byte_buf_append_u8(&png_buf, 137); sp_byte_buf_append_u8(&png_buf, 80);
+    sp_byte_buf_append_u8(&png_buf, 78);  sp_byte_buf_append_u8(&png_buf, 71);
+    sp_byte_buf_append_u8(&png_buf, 13);  sp_byte_buf_append_u8(&png_buf, 10);
+    sp_byte_buf_append_u8(&png_buf, 26);  sp_byte_buf_append_u8(&png_buf, 10);
+    // IHDR (len 13)
+    push_u32_be(&png_buf, 13);
+    sp_byte_buf_append_u8(&png_buf, 73); sp_byte_buf_append_u8(&png_buf, 72);
+    sp_byte_buf_append_u8(&png_buf, 68); sp_byte_buf_append_u8(&png_buf, 82);
+    push_u32_be(&png_buf, 2); // w
+    push_u32_be(&png_buf, 1); // h
+    sp_byte_buf_append_u8(&png_buf, 8); // bit_depth
+    sp_byte_buf_append_u8(&png_buf, 6); // color_type RGBA
+    sp_byte_buf_append_u8(&png_buf, 0);
+    sp_byte_buf_append_u8(&png_buf, 0);
+    sp_byte_buf_append_u8(&png_buf, 0);
+    push_u32_be(&png_buf, 0); // dummy CRC
+    // IDAT: 2-byte zlib (0x78, 0x01) + stored block (BFINAL=1, LEN=9, NLEN=0xFFF6) + [filter=1, 10,20,30,255, 5,0,0,0] + 4-byte adler
+    push_u32_be(&png_buf, 20);
+    sp_byte_buf_append_u8(&png_buf, 73); sp_byte_buf_append_u8(&png_buf, 68);
+    sp_byte_buf_append_u8(&png_buf, 65); sp_byte_buf_append_u8(&png_buf, 84);
+    sp_byte_buf_append_u8(&png_buf, 120); sp_byte_buf_append_u8(&png_buf, 1); // zlib header
+    sp_byte_buf_append_u8(&png_buf, 1); // BFINAL=1, BTYPE=0
+    push_u16_le(&png_buf, 9);
+    push_u16_le(&png_buf, 65526); // ~9
+    sp_byte_buf_append_u8(&png_buf, 1); // Sub filter
+    sp_byte_buf_append_u8(&png_buf, 10); sp_byte_buf_append_u8(&png_buf, 20);
+    sp_byte_buf_append_u8(&png_buf, 30); sp_byte_buf_append_u8(&png_buf, 255);
+    sp_byte_buf_append_u8(&png_buf, 5);  sp_byte_buf_append_u8(&png_buf, 0);
+    sp_byte_buf_append_u8(&png_buf, 0);  sp_byte_buf_append_u8(&png_buf, 0);
+    push_u32_be(&png_buf, 0); // adler
+    push_u32_be(&png_buf, 0); // CRC
+    // IEND
+    push_u32_be(&png_buf, 0);
+    sp_byte_buf_append_u8(&png_buf, 73); sp_byte_buf_append_u8(&png_buf, 69);
+    sp_byte_buf_append_u8(&png_buf, 78); sp_byte_buf_append_u8(&png_buf, 68);
+    push_u32_be(&png_buf, 0);
+
+    mut img_png: SpDecodedImage = sp_decode_image_bytes(&png_buf);
+    unsafe {
+        assert_true(img_png.valid && img_png.width == 2 && img_png.height == 1, "FAIL: PNG decode dims", fails);
+        let pp1: i32 = *(((img_png.pixels as i64) + (4 as i64)) as *i32);
+        // Pixel 1 = Pixel 0 + (5,0,0,0) = (15,20,30,255)
+        assert_true(sp_color_eq(pp1, sp_pack_argb(255, 15, 20, 30)), "FAIL: PNG Sub filter pixel", fails);
+    }
+    sp_decoded_image_free(img_png);
+    sp_byte_buf_destroy(png_buf);
+
+    // 5. WAV 16-bit PCM Decode
+    mut wav_buf: SpByteBuf = sp_byte_buf_create(64 as i64);
+    sp_byte_buf_append_u8(&wav_buf, 82); sp_byte_buf_append_u8(&wav_buf, 73);
+    sp_byte_buf_append_u8(&wav_buf, 70); sp_byte_buf_append_u8(&wav_buf, 70); // RIFF
+    push_u32_le(&wav_buf, 40);
+    sp_byte_buf_append_u8(&wav_buf, 87); sp_byte_buf_append_u8(&wav_buf, 65);
+    sp_byte_buf_append_u8(&wav_buf, 86); sp_byte_buf_append_u8(&wav_buf, 69); // WAVE
+    sp_byte_buf_append_u8(&wav_buf, 102); sp_byte_buf_append_u8(&wav_buf, 109);
+    sp_byte_buf_append_u8(&wav_buf, 116); sp_byte_buf_append_u8(&wav_buf, 32); // "fmt "
+    push_u32_le(&wav_buf, 16);
+    push_u16_le(&wav_buf, 1);     // PCM
+    push_u16_le(&wav_buf, 1);     // mono
+    push_u32_le(&wav_buf, 44100); // rate
+    push_u32_le(&wav_buf, 88200); // byte_rate
+    push_u16_le(&wav_buf, 2);     // block_align
+    push_u16_le(&wav_buf, 16);    // bits
+    sp_byte_buf_append_u8(&wav_buf, 100); sp_byte_buf_append_u8(&wav_buf, 97);
+    sp_byte_buf_append_u8(&wav_buf, 116); sp_byte_buf_append_u8(&wav_buf, 97); // "data"
+    push_u32_le(&wav_buf, 4);     // 2 samples
+    push_u16_le(&wav_buf, 1234);
+    push_u16_le(&wav_buf, 40000); // negative signed i16 (-25536)
+    mut aud: SpDecodedAudio = sp_decode_wav(&wav_buf);
+    assert_true(aud.valid && aud.sample_rate == 44100 && aud.frame_count == 2, "FAIL: WAV decode", fails);
+    sp_decoded_audio_free(aud);
+    sp_byte_buf_destroy(wav_buf);
+
+    // 6. BitmapFont & SpriteSheet / AnimDef
+    mut font: SpBitmapFont = sp_bfont_from_grid(1, 8, 12, 16, 32, 96);
+    let msz: SpVec2i = sp_bfont_measure_text(&font, "ABC");
+    assert_true(msz.x == 24 && msz.y == 12, "FAIL: BitmapFont measure_text", fails);
+    sp_bfont_destroy(font);
+
+    mut sheet: SpSpriteSheetAsset = sp_sheet_create(1, 16);
+    assert_true(sp_sheet_add_grid(&sheet, 4, 2, 16, 16) == 8, "FAIL: SpriteSheet add_grid", fails);
+    sp_sheet_destroy(sheet);
+
+    // 7. SpAssetManager: Dedup, Refcount, Dependencies, Placeholder, Hot-Reload
+    mut mgr: SpAssetManager = sp_asset_mgr_create(32, 1048576 as i64);
+    let h1: SpAssetHandle = sp_asset_load_texture(&mgr, bmp_path);
+    let h2: SpAssetHandle = sp_asset_load_texture(&mgr, "BIN\\TESTS\\tmp_test_asset.bmp");
+    assert_true(h1.id >= 0 && h1.id == h2.id, "FAIL: Asset path dedup failed", fails);
+    unsafe {
+        let sl: *SpAssetSlot = sp_asset_get_slot(&mgr, h1);
+        assert_true((*sl).ref_count == 2, "FAIL: Asset ref_count expected 2", fails);
+    }
+
+    // Dependency edge test: anim -> texture
+    let anim_path: string = "bin/tests/tmp_test_anim.spanim";
+    sph_file_write(anim_path, "fps=12\nloop=1\nframes=0,1,2\n");
+    let ha: SpAssetHandle = sp_asset_load_anim_def(&mgr, anim_path);
+    assert_true(sp_asset_add_dep(&mgr, ha, h1), "FAIL: add_dep failed", fails);
+    unsafe {
+        let anp: *SpAnimDefAsset = sp_asset_get_anim_def(&mgr, ha);
+        assert_true((*anp).valid && (*anp).frame_count == 3, "FAIL: anim_def load", fails);
+        assert_true((*sp_asset_get_slot(&mgr, h1)).ref_count == 3, "FAIL: dep retain failed", fails);
+    }
+    sp_asset_release(&mgr, ha);
+    unsafe {
+        assert_true((*sp_asset_get_slot(&mgr, h1)).ref_count == 2, "FAIL: dep cascading release failed", fails);
+    }
+
+    // Missing file placeholder fallback
+    let h_miss: SpAssetHandle = sp_asset_load_texture(&mgr, "bin/tests/does_not_exist.png");
+    unsafe {
+        let sl_m: *SpAssetSlot = sp_asset_get_slot(&mgr, h_miss);
+        assert_true((*sl_m).is_placeholder, "FAIL: missing asset should use placeholder", fails);
+        let ph_img: *SpDecodedImage = sp_asset_get_image(&mgr, h_miss);
+        assert_true((*ph_img).valid && (*ph_img).width == 16, "FAIL: placeholder dims", fails);
+    }
+    sp_asset_release(&mgr, h_miss);
+
+    // Hot Reload test
+    sp_asset_enable_hot_reload(&mgr, true, 1);
+    Sleep(20);
+    unsafe {
+        let px2: *i32 = sph_alloc((16 as i64) * (4 as i64)) as *i32;
+        memset(px2 as *void, 0, (16 as i64) * (4 as i64));
+        *px2 = sp_pack_argb(255, 11, 22, 33);
+        sp_encode_bmp_file(bmp_path, 4, 4, px2);
+        sph_free(px2 as *void);
+    }
+    let reloaded: i32 = sp_asset_poll_hot_reload(&mgr, h1, bmp_path);
+    assert_true(reloaded == 1, "FAIL: hot reload did not trigger", fails);
+    unsafe {
+        let img_new: *SpDecodedImage = sp_asset_get_image(&mgr, h1);
+        assert_true((*img_new).width == 4 && (*img_new).height == 4, "FAIL: hot reload new dims", fails);
+    }
+    sp_asset_flush_deferred(&mgr);
+
+    sp_asset_release(&mgr, h1);
+    sp_asset_release(&mgr, h2);
+    sp_asset_mgr_destroy(mgr);
+
+    sph_file_delete(bmp_path);
+    sph_file_delete(anim_path);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_assets!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_assets (binary, BMP/TGA/PNG/WAV, fonts, sheets, dedup/deps/hot-reload, zero leaks)");
+    return 0;
+}
+

@@ -1,0 +1,980 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Gameplay Systems, Physics, Enemy AI & Rendering
+// Built strictly on SantientPHP 2D Game Framework public APIs (framework/).
+// Zero per-frame heap/string allocations: HUD/titles use SpFmtBuf.
+// ============================================================================
+
+import "../../framework/core/fmt.sph";
+import "../../framework/math/color.sph";
+import "../../framework/gfx/canvas.sph";
+import "../../framework/gfx/texture.sph";
+import "../../framework/gfx/lighting.sph";
+import "../../framework/physics/aabb.sph";
+import "../../framework/physics/spatial_grid.sph";
+import "../../framework/fx/particle.sph";
+import "../../framework/platform/input_raw.sph";
+import "../../framework/world/tile_grid.sph";
+import "tiles.sph";
+import "animations.sph";
+import "audio.sph";
+import "entities.sph";
+import "levels.sph";
+
+struct BfGame {
+    player: BfEntity,
+    enemy_1: BfEntity,
+    enemy_2: BfEntity,
+    drone: BfEntity,
+    turret: BfEntity,
+    bullet: BfEntity,
+    boss: BfEntity,
+    platform: BfEntity,
+    checkpoint: BfEntity,
+
+    // Fixed 16-slot reactive particles (no heap churn)
+    p0: SpParticle, p1: SpParticle, p2: SpParticle, p3: SpParticle,
+    p4: SpParticle, p5: SpParticle, p6: SpParticle, p7: SpParticle,
+    p8: SpParticle, p9: SpParticle, p10: SpParticle, p11: SpParticle,
+    p12: SpParticle, p13: SpParticle, p14: SpParticle, p15: SpParticle,
+    particle_cfg: SpParticleConfig,
+
+    level_idx: i32,
+    camera_x: f32,
+    camera_y: f32,
+    score: i32,
+    coins: i32,
+    is_level_cleared: bool,
+    is_game_over: bool,
+    cloud_scroll: f32,
+
+    jump_buffer_timer: f32,
+    hitstop_timer: f32,
+    shake_intensity: f32,
+    shake_offset_x: f32,
+    shake_offset_y: f32,
+    checkpoint_x: f32,
+    checkpoint_y: f32,
+
+    spatial_grid: SpSpatialGrid,
+    lightmap: SpLightmap,
+    title_buf: SpFmtBuf,
+    torch_timer: f32,
+    boss_music_started: bool,
+    biome: i32,
+    has_lighting: bool,
+}
+
+fn bf_spawn_entity_markers(map: SpTileGrid,
+                           &en1: BfEntity, &en2: BfEntity, &drn: BfEntity,
+                           &tur: BfEntity, &bss: BfEntity, &plt: BfEntity,
+                           &chk: BfEntity, &chk_x: f32, &chk_y: f32): void {
+    mut r: i32 = 0;
+    while (r < map.rows) {
+        mut c: i32 = 0;
+        while (c < map.cols) {
+            let t: i32 = sp_tile_grid_get(map, c, r);
+            let wx: f32 = (c * 16) as f32;
+            let wy: f32 = (r * 16) as f32;
+
+            if (t == 9) {
+                chk = bf_entity_create_checkpoint(8, wx, wy);
+                chk_x = wx;
+                chk_y = wy;
+            } else if (t == 10) {
+                sp_tile_grid_set(map, c, r, 0);
+                en1 = bf_entity_create_enemy(2, wx, wy, wx - (48.0 as f32), wx + (64.0 as f32));
+            } else if (t == 11) {
+                sp_tile_grid_set(map, c, r, 0);
+                en2 = bf_entity_create_enemy(3, wx, wy, wx - (48.0 as f32), wx + (64.0 as f32));
+            } else if (t == 12) {
+                sp_tile_grid_set(map, c, r, 0);
+                drn = bf_entity_create_drone(4, wx, wy);
+            } else if (t == 13) {
+                sp_tile_grid_set(map, c, r, 0);
+                tur = bf_entity_create_turret(5, wx, wy);
+            } else if (t == 14) {
+                sp_tile_grid_set(map, c, r, 0);
+                bss = bf_entity_create_boss(6, wx, wy);
+            } else if (t == 15) {
+                sp_tile_grid_set(map, c, r, 0);
+                plt = bf_entity_create_platform(7, wx, wy, wx - (40.0 as f32), wx + (60.0 as f32), 45.0 as f32);
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+}
+
+fn bf_game_create(level_idx: i32, map: SpTileGrid): BfGame {
+    let info: BfLevelInfo = bf_build_level(map, level_idx);
+
+    let spawn_x: f32 = 48.0 as f32;
+    let spawn_y: f32 = 380.0 as f32;
+    let ply: BfEntity = bf_entity_create_player(1, spawn_x, spawn_y);
+
+    bf_audio_set_bgm(info.bgm_track);
+
+    mut en1: BfEntity = bf_entity_create_empty(2);
+    mut en2: BfEntity = bf_entity_create_empty(3);
+    mut drn: BfEntity = bf_entity_create_empty(4);
+    mut tur: BfEntity = bf_entity_create_empty(5);
+    mut bss: BfEntity = bf_entity_create_empty(6);
+    mut plt: BfEntity = bf_entity_create_empty(7);
+    mut chk: BfEntity = bf_entity_create_empty(8);
+    mut chk_x: f32 = spawn_x;
+    mut chk_y: f32 = spawn_y;
+
+    bf_spawn_entity_markers(map, en1, en2, drn, tur, bss, plt, chk, chk_x, chk_y);
+
+    mut title_buf: SpFmtBuf = sp_fmt_create(96 as i64);
+    bf_format_level_title(title_buf, info);
+
+    let empty_p: SpParticle = sp_particle_inactive();
+
+    return BfGame {
+        player: ply,
+        enemy_1: en1,
+        enemy_2: en2,
+        drone: drn,
+        turret: tur,
+        bullet: bf_entity_create_empty(9),
+        boss: bss,
+        platform: plt,
+        checkpoint: chk,
+        p0: empty_p, p1: empty_p, p2: empty_p, p3: empty_p,
+        p4: empty_p, p5: empty_p, p6: empty_p, p7: empty_p,
+        p8: empty_p, p9: empty_p, p10: empty_p, p11: empty_p,
+        p12: empty_p, p13: empty_p, p14: empty_p, p15: empty_p,
+        particle_cfg: sp_particle_config_default(),
+        level_idx: level_idx,
+        camera_x: 0.0 as f32,
+        camera_y: 0.0 as f32,
+        score: 0,
+        coins: 0,
+        is_level_cleared: false,
+        is_game_over: false,
+        cloud_scroll: 0.0 as f32,
+        jump_buffer_timer: 0.0 as f32,
+        hitstop_timer: 0.0 as f32,
+        shake_intensity: 0.0 as f32,
+        shake_offset_x: 0.0 as f32,
+        shake_offset_y: 0.0 as f32,
+        checkpoint_x: chk_x,
+        checkpoint_y: chk_y,
+        spatial_grid: sp_spatial_grid_create(640, 480, 64, 16),
+        lightmap: sp_lightmap_create(640, 480),
+        title_buf: title_buf,
+        torch_timer: 0.0 as f32,
+        boss_music_started: false,
+        biome: info.biome,
+        has_lighting: info.has_lighting,
+    };
+}
+
+fn bf_game_destroy(&game: BfGame): void {
+    sp_spatial_grid_destroy(game.spatial_grid);
+    sp_lightmap_destroy(game.lightmap);
+    sp_fmt_destroy(game.title_buf);
+}
+
+// ----------------------------------------------------------------------------
+// Particle Spawning Helpers
+// ----------------------------------------------------------------------------
+
+fn bf_spawn_particle(&g: BfGame, x: f32, y: f32, vx: f32, vy: f32, life: f32, color: i32): void {
+    let p: SpParticle = sp_particle_create(x, y, vx, vy, life, color);
+    if (!g.p0.active) { g.p0 = p; }
+    else if (!g.p1.active) { g.p1 = p; }
+    else if (!g.p2.active) { g.p2 = p; }
+    else if (!g.p3.active) { g.p3 = p; }
+    else if (!g.p4.active) { g.p4 = p; }
+    else if (!g.p5.active) { g.p5 = p; }
+    else if (!g.p6.active) { g.p6 = p; }
+    else if (!g.p7.active) { g.p7 = p; }
+    else if (!g.p8.active) { g.p8 = p; }
+    else if (!g.p9.active) { g.p9 = p; }
+    else if (!g.p10.active) { g.p10 = p; }
+    else if (!g.p11.active) { g.p11 = p; }
+    else if (!g.p12.active) { g.p12 = p; }
+    else if (!g.p13.active) { g.p13 = p; }
+    else if (!g.p14.active) { g.p14 = p; }
+    else if (!g.p15.active) { g.p15 = p; }
+}
+
+fn bf_spawn_dust_burst(&g: BfGame, x: f32, y: f32): void {
+    let col: i32 = sp_color_to_u32(sp_color(210, 215, 220, 220));
+    bf_spawn_particle(g, x - (4.0 as f32), y, -50.0 as f32, -20.0 as f32, 0.22 as f32, col);
+    bf_spawn_particle(g, x + (4.0 as f32), y, 50.0 as f32, -20.0 as f32, 0.22 as f32, col);
+}
+
+fn bf_spawn_sparkles(&g: BfGame, x: f32, y: f32): void {
+    let col: i32 = bf_col_coin_gold();
+    bf_spawn_particle(g, x, y, -30.0 as f32, -70.0 as f32, 0.35 as f32, col);
+    bf_spawn_particle(g, x, y, 30.0 as f32, -70.0 as f32, 0.35 as f32, col);
+    bf_spawn_particle(g, x, y, 0.0 as f32, -90.0 as f32, 0.40 as f32, sp_col_white());
+}
+
+fn bf_spawn_splatter(&g: BfGame, x: f32, y: f32, col: i32): void {
+    bf_spawn_particle(g, x, y, -60.0 as f32, -60.0 as f32, 0.30 as f32, col);
+    bf_spawn_particle(g, x, y, 60.0 as f32, -60.0 as f32, 0.30 as f32, col);
+    bf_spawn_particle(g, x, y, -20.0 as f32, -80.0 as f32, 0.35 as f32, col);
+    bf_spawn_particle(g, x, y, 20.0 as f32, -80.0 as f32, 0.35 as f32, col);
+}
+
+// ----------------------------------------------------------------------------
+// Player Physics & Tile Collision
+// ----------------------------------------------------------------------------
+
+fn bf_update_player_physics(&g: BfGame, map: SpTileGrid, inp: SpRawInput, dt: f32): void {
+    mut p: BfEntity = g.player;
+
+    let left_down: bool = sp_raw_is_down(inp, sp_key_a()) || sp_raw_is_down(inp, sp_key_left());
+    let right_down: bool = sp_raw_is_down(inp, sp_key_d()) || sp_raw_is_down(inp, sp_key_right());
+    let jump_down: bool = sp_raw_is_down(inp, sp_key_space()) || sp_raw_is_down(inp, sp_key_w()) || sp_raw_is_down(inp, sp_key_up());
+    let jump_pressed: bool = sp_raw_just_pressed(inp, sp_key_space()) || sp_raw_just_pressed(inp, sp_key_w()) || sp_raw_just_pressed(inp, sp_key_up());
+
+    let move_accel: f32 = 1400.0 as f32;
+    let max_speed: f32 = 160.0 as f32;
+    mut friction: f32 = 4.0 as f32;
+    if (p.is_grounded) {
+        friction = 14.0 as f32;
+    }
+
+    if (left_down) {
+        p.vel_x = p.vel_x - move_accel * dt;
+        if (p.vel_x < -max_speed) { p.vel_x = -max_speed; }
+        p.direction = -1.0 as f32;
+        p.anim.flip_x = true;
+    } else if (right_down) {
+        p.vel_x = p.vel_x + move_accel * dt;
+        if (p.vel_x > max_speed) { p.vel_x = max_speed; }
+        p.direction = 1.0 as f32;
+        p.anim.flip_x = false;
+    } else {
+        let drag: f32 = friction * dt;
+        if (drag >= (1.0 as f32)) {
+            p.vel_x = 0.0 as f32;
+        } else {
+            p.vel_x = p.vel_x * ((1.0 as f32) - drag);
+        }
+    }
+
+    if (jump_pressed) {
+        g.jump_buffer_timer = 0.12 as f32;
+    } else if (g.jump_buffer_timer > (0.0 as f32)) {
+        g.jump_buffer_timer = g.jump_buffer_timer - dt;
+    }
+
+    if (p.is_grounded) {
+        p.coyote_timer = 0.12 as f32;
+    } else {
+        p.coyote_timer = p.coyote_timer - dt;
+    }
+
+    if (g.jump_buffer_timer > (0.0 as f32) && (p.is_grounded || p.coyote_timer > (0.0 as f32))) {
+        p.vel_y = -395.0 as f32;
+        p.is_grounded = false;
+        p.coyote_timer = 0.0 as f32;
+        g.jump_buffer_timer = 0.0 as f32;
+
+        p.squash_x = 0.75 as f32;
+        p.squash_y = 1.30 as f32;
+        bf_audio_play_jump();
+        bf_spawn_dust_burst(g, p.pos_x + (12.0 as f32), p.pos_y + (32.0 as f32));
+    } else if (!jump_down && p.vel_y < (-100.0 as f32)) {
+        p.vel_y = p.vel_y * (0.65 as f32);
+    }
+
+    let gravity: f32 = 980.0 as f32;
+    p.vel_y = p.vel_y + gravity * dt;
+    if (p.vel_y > (650.0 as f32)) { p.vel_y = 650.0 as f32; }
+
+    // Horizontal integration & tile collision
+    let next_x: f32 = p.pos_x + p.vel_x * dt;
+    let col_left: i32 = ((next_x + p.col_offset_x) / (16.0 as f32)) as i32;
+    let col_right: i32 = ((next_x + p.col_offset_x + p.col_width) / (16.0 as f32)) as i32;
+    let col_top: i32 = ((p.pos_y + p.col_offset_y) / (16.0 as f32)) as i32;
+    let col_bottom: i32 = ((p.pos_y + p.col_offset_y + p.col_height - (1.0 as f32)) / (16.0 as f32)) as i32;
+
+    mut blocked_x: bool = false;
+    if (p.vel_x > (0.0 as f32)) {
+        mut r: i32 = col_top;
+        while (r <= col_bottom) {
+            let t: i32 = sp_tile_grid_get(map, col_right, r);
+            if (bf_tile_is_solid(t) || bf_tile_is_crumble(t)) {
+                blocked_x = true;
+                p.pos_x = ((col_right * 16) as f32) - p.col_offset_x - p.col_width;
+                p.vel_x = 0.0 as f32;
+            }
+            r = r + 1;
+        }
+    } else if (p.vel_x < (0.0 as f32)) {
+        mut r: i32 = col_top;
+        while (r <= col_bottom) {
+            let t: i32 = sp_tile_grid_get(map, col_left, r);
+            if (bf_tile_is_solid(t) || bf_tile_is_crumble(t)) {
+                blocked_x = true;
+                p.pos_x = (((col_left + 1) * 16) as f32) - p.col_offset_x;
+                p.vel_x = 0.0 as f32;
+            }
+            r = r + 1;
+        }
+    }
+    if (!blocked_x) {
+        p.pos_x = next_x;
+    }
+
+    if (p.pos_x < (0.0 as f32)) { p.pos_x = 0.0 as f32; p.vel_x = 0.0 as f32; }
+    if (p.pos_x > (624.0 as f32)) { p.pos_x = 624.0 as f32; p.vel_x = 0.0 as f32; }
+
+    // Vertical integration & tile collision
+    let was_grounded_before: bool = p.is_grounded;
+    let next_y: f32 = p.pos_y + p.vel_y * dt;
+    let cur_left: i32 = ((p.pos_x + p.col_offset_x) / (16.0 as f32)) as i32;
+    let cur_right: i32 = ((p.pos_x + p.col_offset_x + p.col_width) / (16.0 as f32)) as i32;
+    let v_top: i32 = ((next_y + p.col_offset_y) / (16.0 as f32)) as i32;
+    let v_bottom: i32 = ((next_y + p.col_offset_y + p.col_height) / (16.0 as f32)) as i32;
+
+    mut grounded: bool = false;
+    if (p.vel_y >= (0.0 as f32)) {
+        mut c: i32 = cur_left;
+        while (c <= cur_right) {
+            let t: i32 = sp_tile_grid_get(map, c, v_bottom);
+            if (bf_tile_is_solid(t) || bf_tile_is_crumble(t)) {
+                grounded = true;
+                p.pos_y = ((v_bottom * 16) as f32) - p.col_offset_y - p.col_height;
+                p.vel_y = 0.0 as f32;
+                if (bf_tile_is_crumble(t)) {
+                    bf_audio_play_crumble();
+                }
+            }
+            c = c + 1;
+        }
+    } else if (p.vel_y < (0.0 as f32)) {
+        mut c: i32 = cur_left;
+        while (c <= cur_right) {
+            let t: i32 = sp_tile_grid_get(map, c, v_top);
+            if (bf_tile_is_solid(t) || bf_tile_is_crumble(t)) {
+                p.pos_y = (((v_top + 1) * 16) as f32) - p.col_offset_y;
+                p.vel_y = 0.0 as f32;
+            }
+            c = c + 1;
+        }
+    }
+
+    if (g.platform.active) {
+        let plat_box: SpAABB = bf_entity_get_collider_aabb(g.platform);
+        let feet_y: f32 = p.pos_y + p.col_offset_y + p.col_height;
+        let px_center: f32 = p.pos_x + (12.0 as f32);
+        if (p.vel_y >= (0.0 as f32) && px_center >= plat_box.min_x && px_center <= plat_box.max_x &&
+            feet_y >= plat_box.min_y && feet_y <= (plat_box.min_y + (10.0 as f32))) {
+            grounded = true;
+            p.pos_y = plat_box.min_y - p.col_offset_y - p.col_height;
+            p.vel_y = 0.0 as f32;
+            p.pos_x = p.pos_x + g.platform.vel_x * dt;
+        }
+    }
+
+    if (!grounded) {
+        p.pos_y = next_y;
+    }
+    p.is_grounded = grounded;
+
+    if (!was_grounded_before && grounded) {
+        p.squash_x = 1.30 as f32;
+        p.squash_y = 0.70 as f32;
+        bf_spawn_dust_burst(g, p.pos_x + (12.0 as f32), p.pos_y + (32.0 as f32));
+    }
+
+    p.squash_x = p.squash_x + ((1.0 as f32) - p.squash_x) * (14.0 as f32) * dt;
+    p.squash_y = p.squash_y + ((1.0 as f32) - p.squash_y) * (14.0 as f32) * dt;
+
+    if (p.pos_y > (460.0 as f32)) {
+        p.pos_x = g.checkpoint_x;
+        p.pos_y = g.checkpoint_y;
+        p.vel_x = 0.0 as f32;
+        p.vel_y = 0.0 as f32;
+        p.health = p.health - 1;
+        g.hitstop_timer = 0.08 as f32;
+        g.shake_intensity = 8.0 as f32;
+        bf_audio_play_hurt();
+    }
+
+    if (!p.is_grounded) {
+        if (p.anim.clip_id != bf_clip_jump() || !p.anim.is_playing) {
+            p.anim.clip_id = bf_clip_jump();
+            p.anim.frame = 0;
+            p.anim.timer = 0.0 as f32;
+            p.anim.is_playing = true;
+        }
+    } else if (p.vel_x > (10.0 as f32) || p.vel_x < (-10.0 as f32)) {
+        if (p.anim.clip_id != bf_clip_run() || !p.anim.is_playing) {
+            p.anim.clip_id = bf_clip_run();
+            p.anim.frame = 0;
+            p.anim.timer = 0.0 as f32;
+            p.anim.is_playing = true;
+        }
+    } else {
+        if (p.anim.clip_id != bf_clip_idle() || !p.anim.is_playing) {
+            p.anim.clip_id = bf_clip_idle();
+            p.anim.frame = 0;
+            p.anim.timer = 0.0 as f32;
+            p.anim.is_playing = true;
+        }
+    }
+    let pa: SpAnimState = bf_anim_update(p.anim, dt);
+    p.anim.frame = pa.frame;
+    p.anim.timer = pa.timer;
+    p.anim.is_playing = pa.is_playing;
+
+    if (p.invincible_timer > (0.0 as f32)) {
+        p.invincible_timer = p.invincible_timer - dt;
+    }
+
+    g.player = p;
+}
+
+// ----------------------------------------------------------------------------
+// Enemy AI & Sky Knight Mini-Boss
+// ----------------------------------------------------------------------------
+
+fn bf_update_enemy_ai(en: BfEntity, player: BfEntity, dt: f32): BfEntity {
+    if (!en.active) { return en; }
+    mut e: BfEntity = en;
+
+    let dist_x: f32 = player.pos_x - e.pos_x;
+    let dist_y: f32 = player.pos_y - e.pos_y;
+    mut abs_dx: f32 = dist_x;
+    if (abs_dx < (0.0 as f32)) { abs_dx = -abs_dx; }
+    mut abs_dy: f32 = dist_y;
+    if (abs_dy < (0.0 as f32)) { abs_dy = -abs_dy; }
+
+    if (e.entity_type == bf_entity_enemy()) {
+        if (e.ai_state == bf_ai_patrol()) {
+            if (abs_dx < (160.0 as f32) && abs_dy < (40.0 as f32)) {
+                e.ai_state = bf_ai_alert();
+                e.ai_timer = 0.35 as f32;
+            } else {
+                let next_x: f32 = e.pos_x + e.vel_x * dt;
+                if (e.vel_x > (0.0 as f32)) {
+                    if (next_x >= e.patrol_max) { e.vel_x = -40.0 as f32; e.anim.flip_x = true; }
+                    else { e.pos_x = next_x; }
+                } else {
+                    if (next_x <= e.patrol_min) { e.vel_x = 40.0 as f32; e.anim.flip_x = false; }
+                    else { e.pos_x = next_x; }
+                }
+            }
+        } else if (e.ai_state == bf_ai_alert()) {
+            e.ai_timer = e.ai_timer - dt;
+            if (e.ai_timer <= (0.0 as f32)) {
+                e.ai_state = bf_ai_chase();
+            }
+        } else if (e.ai_state == bf_ai_chase()) {
+            let chase_speed: f32 = 72.0 as f32;
+            if (dist_x > (0.0 as f32)) {
+                e.vel_x = chase_speed; e.anim.flip_x = false;
+            } else {
+                e.vel_x = -chase_speed; e.anim.flip_x = true;
+            }
+            e.pos_x = e.pos_x + e.vel_x * dt;
+            if (abs_dx > (220.0 as f32)) {
+                e.ai_state = bf_ai_patrol();
+                e.vel_x = 40.0 as f32;
+            }
+        }
+    } else if (e.entity_type == bf_entity_drone()) {
+        let steer_speed: f32 = 65.0 as f32;
+        mut dir_x: f32 = -1.0 as f32;
+        if (dist_x > (0.0 as f32)) { dir_x = 1.0 as f32; }
+        mut dir_y: f32 = -1.0 as f32;
+        if (dist_y > (0.0 as f32)) { dir_y = 1.0 as f32; }
+        e.pos_x = e.pos_x + dir_x * steer_speed * dt;
+        e.pos_y = e.pos_y + dir_y * (steer_speed * (0.6 as f32)) * dt;
+        e.anim.flip_x = (dir_x < (0.0 as f32));
+    }
+
+    e.anim = bf_anim_update(e.anim, dt);
+    return e;
+}
+
+fn bf_update_boss_ai(boss: BfEntity, player: BfEntity, dt: f32): BfEntity {
+    if (!boss.active) { return boss; }
+    mut b: BfEntity = boss;
+
+    let is_phase2: bool = (b.health <= 4);
+    if (is_phase2) { b.phase = 2; } else { b.phase = 1; }
+
+    mut dash_speed: f32 = 65.0 as f32;
+    if (is_phase2) { dash_speed = 95.0 as f32; }
+
+    b.pos_x = b.pos_x + b.direction * dash_speed * dt;
+    if (b.pos_x >= b.patrol_max) {
+        b.direction = -1.0 as f32;
+        b.anim.flip_x = true;
+    } else if (b.pos_x <= b.patrol_min) {
+        b.direction = 1.0 as f32;
+        b.anim.flip_x = false;
+    }
+
+    b.shoot_timer = b.shoot_timer - dt;
+    if (b.shoot_timer <= (0.0 as f32) && b.is_grounded) {
+        b.vel_y = -350.0 as f32;
+        b.is_grounded = false;
+        if (is_phase2) { b.shoot_timer = 1.8 as f32; }
+        else { b.shoot_timer = 3.0 as f32; }
+    }
+
+    b.vel_y = b.vel_y + (900.0 as f32) * dt;
+    b.pos_y = b.pos_y + b.vel_y * dt;
+    if (b.pos_y >= (96.0 as f32)) {
+        b.pos_y = 96.0 as f32;
+        b.vel_y = 0.0 as f32;
+        b.is_grounded = true;
+    }
+
+    b.anim = bf_anim_update(b.anim, dt);
+    return b;
+}
+
+fn bf_resolve_enemy_stomp(&g: BfGame, &enemy: BfEntity, p_box: SpAABB,
+                          bounce_vy: f32, score_gain: i32, splat_col: i32): void {
+    if (!enemy.active) { return; }
+    let e_box: SpAABB = bf_entity_get_collider_aabb(enemy);
+    if (!sp_aabb_intersects(p_box, e_box)) { return; }
+
+    if (g.player.vel_y > (50.0 as f32) && p_box.max_y <= (e_box.min_y + (8.0 as f32))) {
+        enemy.active = false;
+        g.player.vel_y = bounce_vy;
+        g.score = g.score + score_gain;
+        g.hitstop_timer = 0.05 as f32;
+        g.shake_intensity = 4.0 as f32;
+        bf_audio_play_stomp();
+        bf_spawn_splatter(g, enemy.pos_x + (8.0 as f32), enemy.pos_y + (8.0 as f32), splat_col);
+    } else if (g.player.invincible_timer <= (0.0 as f32)) {
+        g.player.health = g.player.health - 1;
+        g.player.invincible_timer = 1.0 as f32;
+        g.hitstop_timer = 0.08 as f32;
+        g.shake_intensity = 6.0 as f32;
+        bf_audio_play_hurt();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Main Gameplay Update Step
+// ----------------------------------------------------------------------------
+
+fn bf_game_update(&g: BfGame, map: SpTileGrid, inp: SpRawInput, dt: f32): void {
+    if (g.is_game_over || g.is_level_cleared) {
+        return;
+    }
+
+    if (sp_raw_just_pressed(inp, sp_key_m())) {
+        bf_audio_toggle_mute();
+    }
+
+    if (g.hitstop_timer > (0.0 as f32)) {
+        g.hitstop_timer = g.hitstop_timer - dt;
+        g.shake_intensity = g.shake_intensity * (0.85 as f32);
+        if (g.shake_intensity < (0.2 as f32)) { g.shake_intensity = 0.0 as f32; }
+        return;
+    }
+
+    g.shake_intensity = g.shake_intensity * (0.85 as f32);
+    if (g.shake_intensity < (0.2 as f32)) { g.shake_intensity = 0.0 as f32; }
+
+    // 1. Moving Platform
+    if (g.platform.active) {
+        g.platform.pos_x = g.platform.pos_x + g.platform.vel_x * dt;
+        if (g.platform.pos_x >= g.platform.patrol_max) {
+            g.platform.vel_x = -g.platform.vel_x;
+        } else if (g.platform.pos_x <= g.platform.patrol_min) {
+            g.platform.vel_x = -g.platform.vel_x;
+        }
+    }
+
+    // 2. Player Physics
+    bf_update_player_physics(g, map, inp, dt);
+
+    // 3. Enemy AI
+    g.enemy_1 = bf_update_enemy_ai(g.enemy_1, g.player, dt);
+    g.enemy_2 = bf_update_enemy_ai(g.enemy_2, g.player, dt);
+    g.drone = bf_update_enemy_ai(g.drone, g.player, dt);
+
+    // 4. Boss AI
+    if (g.boss.active) {
+        if (!g.boss_music_started && g.player.pos_x > (400.0 as f32)) {
+            g.boss_music_started = true;
+            bf_audio_set_bgm(4);
+        }
+        g.boss = bf_update_boss_ai(g.boss, g.player, dt);
+    }
+
+    // 5. Turret & Bullet
+    if (g.turret.active && !g.bullet.active) {
+        g.turret.shoot_timer = g.turret.shoot_timer - dt;
+        if (g.turret.shoot_timer <= (0.0 as f32)) {
+            g.turret.shoot_timer = 2.2 as f32;
+            let flight_time: f32 = 0.6 as f32;
+            let aim_x: f32 = g.player.pos_x + g.player.vel_x * flight_time;
+            let dx: f32 = aim_x - g.turret.pos_x;
+            let speed: f32 = 180.0 as f32;
+            mut vx: f32 = -speed;
+            if (dx > (0.0 as f32)) { vx = speed; }
+            g.bullet = bf_entity_create_bullet(9, g.turret.pos_x, g.turret.pos_y + (4.0 as f32), vx, 0.0 as f32);
+            bf_audio_play_laser();
+        }
+    }
+
+    if (g.bullet.active) {
+        g.bullet.pos_x = g.bullet.pos_x + g.bullet.vel_x * dt;
+        g.bullet.ai_timer = g.bullet.ai_timer - dt;
+        if (g.bullet.ai_timer <= (0.0 as f32) || g.bullet.pos_x < (0.0 as f32) || g.bullet.pos_x > (640.0 as f32)) {
+            g.bullet.active = false;
+        } else {
+            let b_box: SpAABB = bf_entity_get_collider_aabb(g.bullet);
+            let p_box: SpAABB = bf_entity_get_collider_aabb(g.player);
+            if (sp_aabb_intersects(b_box, p_box) && g.player.invincible_timer <= (0.0 as f32)) {
+                g.player.health = g.player.health - 1;
+                g.player.invincible_timer = 1.0 as f32;
+                g.bullet.active = false;
+                g.hitstop_timer = 0.06 as f32;
+                g.shake_intensity = 6.0 as f32;
+                bf_audio_play_hurt();
+            }
+        }
+    }
+
+    // 6. Tile Triggers (Coins, Springs, Spikes, Goal, Checkpoint)
+    let p_box: SpAABB = bf_entity_get_collider_aabb(g.player);
+    let start_col: i32 = (p_box.min_x / (16.0 as f32)) as i32;
+    let end_col: i32 = (p_box.max_x / (16.0 as f32)) as i32;
+    let start_row: i32 = (p_box.min_y / (16.0 as f32)) as i32;
+    let end_row: i32 = (p_box.max_y / (16.0 as f32)) as i32;
+
+    mut r: i32 = start_row;
+    while (r <= end_row) {
+        mut c: i32 = start_col;
+        while (c <= end_col) {
+            let tile: i32 = sp_tile_grid_get(map, c, r);
+            if (bf_tile_is_coin(tile)) {
+                sp_tile_grid_set(map, c, r, 0);
+                g.coins = g.coins + 1;
+                g.score = g.score + 50;
+                bf_audio_play_coin();
+                bf_spawn_sparkles(g, ((c * 16 + 8) as f32), ((r * 16 + 8) as f32));
+            } else if (bf_tile_is_spring(tile)) {
+                g.player.vel_y = -560.0 as f32;
+                g.player.is_grounded = false;
+                g.player.squash_x = 0.65 as f32;
+                g.player.squash_y = 1.45 as f32;
+                bf_audio_play_spring();
+            } else if (bf_tile_is_hazard(tile)) {
+                if (g.player.invincible_timer <= (0.0 as f32)) {
+                    g.player.health = g.player.health - 1;
+                    g.player.vel_y = -300.0 as f32;
+                    g.player.invincible_timer = 1.0 as f32;
+                    g.hitstop_timer = 0.08 as f32;
+                    g.shake_intensity = 8.0 as f32;
+                    bf_audio_play_hurt();
+                }
+            } else if (bf_tile_is_goal(tile)) {
+                if (!g.is_level_cleared) {
+                    g.is_level_cleared = true;
+                    g.score = g.score + 500;
+                    bf_audio_play_victory();
+                }
+            } else if (bf_tile_is_checkpoint(tile)) {
+                g.checkpoint_x = (c * 16) as f32;
+                g.checkpoint_y = (r * 16) as f32;
+                sp_tile_grid_set(map, c, r, 0);
+                bf_audio_play_coin();
+                bf_spawn_sparkles(g, g.checkpoint_x + (8.0 as f32), g.checkpoint_y + (8.0 as f32));
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    // 7. Combat vs Slimes & Drone
+    bf_resolve_enemy_stomp(g, g.enemy_1, p_box, -320.0 as f32, 100, sp_col_magenta());
+    bf_resolve_enemy_stomp(g, g.enemy_2, p_box, -320.0 as f32, 100, sp_col_magenta());
+    bf_resolve_enemy_stomp(g, g.drone, p_box, -340.0 as f32, 150, sp_col_cyan());
+
+    // 8. Boss Combat
+    if (g.boss.active) {
+        let b_box: SpAABB = bf_entity_get_collider_aabb(g.boss);
+        if (sp_aabb_intersects(p_box, b_box)) {
+            if (g.player.vel_y > (50.0 as f32) && p_box.max_y <= (b_box.min_y + (12.0 as f32))) {
+                g.boss.health = g.boss.health - 1;
+                g.player.vel_y = -360.0 as f32;
+                g.hitstop_timer = 0.08 as f32;
+                g.shake_intensity = 9.0 as f32;
+                bf_audio_play_boss_hit();
+                bf_spawn_splatter(g, g.boss.pos_x + (12.0 as f32), g.boss.pos_y + (16.0 as f32), sp_col_red());
+
+                if (g.boss.health <= 0) {
+                    g.boss.active = false;
+                    g.score = g.score + 1000;
+                    g.is_level_cleared = true;
+                    bf_audio_play_victory();
+                }
+            } else if (g.player.invincible_timer <= (0.0 as f32)) {
+                g.player.health = g.player.health - 1;
+                g.player.invincible_timer = 1.2 as f32;
+                g.hitstop_timer = 0.08 as f32;
+                g.shake_intensity = 8.0 as f32;
+                bf_audio_play_hurt();
+            }
+        }
+    }
+
+    if (g.player.health <= 0) {
+        g.is_game_over = true;
+    }
+
+    // 9. Particles
+    g.p0 = sp_particle_update(g.p0, g.particle_cfg, dt);
+    g.p1 = sp_particle_update(g.p1, g.particle_cfg, dt);
+    g.p2 = sp_particle_update(g.p2, g.particle_cfg, dt);
+    g.p3 = sp_particle_update(g.p3, g.particle_cfg, dt);
+    g.p4 = sp_particle_update(g.p4, g.particle_cfg, dt);
+    g.p5 = sp_particle_update(g.p5, g.particle_cfg, dt);
+    g.p6 = sp_particle_update(g.p6, g.particle_cfg, dt);
+    g.p7 = sp_particle_update(g.p7, g.particle_cfg, dt);
+    g.p8 = sp_particle_update(g.p8, g.particle_cfg, dt);
+    g.p9 = sp_particle_update(g.p9, g.particle_cfg, dt);
+    g.p10 = sp_particle_update(g.p10, g.particle_cfg, dt);
+    g.p11 = sp_particle_update(g.p11, g.particle_cfg, dt);
+    g.p12 = sp_particle_update(g.p12, g.particle_cfg, dt);
+    g.p13 = sp_particle_update(g.p13, g.particle_cfg, dt);
+    g.p14 = sp_particle_update(g.p14, g.particle_cfg, dt);
+    g.p15 = sp_particle_update(g.p15, g.particle_cfg, dt);
+
+    // 10. Cloud drift
+    g.cloud_scroll = g.cloud_scroll + dt * (15.0 as f32);
+    if (g.cloud_scroll >= (640.0 as f32)) {
+        g.cloud_scroll = g.cloud_scroll - (640.0 as f32);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rendering Pipeline (Zero-Leak HUD + Framework SIMD SpLightmap)
+// ----------------------------------------------------------------------------
+
+fn bf_render_particle(ce: SpCanvas, p: SpParticle): void {
+    if (p.active) {
+        sp_canvas_fill_circle(ce, p.pos_x as i32, p.pos_y as i32, 2, p.color);
+    }
+}
+
+fn bf_game_render(ce: SpCanvas, atlas: SpTexture, g: BfGame, map: SpTileGrid,
+                  fps: i32, &hud_buf: SpFmtBuf): void {
+    // 1. Sky & Parallax Background
+    mut sky_col: i32 = sp_color_to_u32(sp_color(160, 70, 140, 255));
+    if (g.biome == 0) {
+        sky_col = bf_col_sky_blue();
+    } else if (g.biome == 1) {
+        sky_col = sp_color_to_u32(sp_color(35, 40, 55, 255));
+    } else if (g.biome == 3) {
+        sky_col = sp_color_to_u32(sp_color(35, 20, 35, 255));
+    }
+    sp_canvas_clear(ce, sky_col);
+
+    if (g.biome != 1) {
+        let c_offset: i32 = g.cloud_scroll as i32;
+        sp_canvas_fill_circle(ce, ((c_offset + 80) % 700) - 50, 60, 24, sp_col_white());
+        sp_canvas_fill_circle(ce, ((c_offset + 105) % 700) - 50, 52, 28, sp_col_white());
+        sp_canvas_fill_circle(ce, ((c_offset + 130) % 700) - 50, 60, 22, sp_col_white());
+        sp_canvas_fill_circle(ce, ((c_offset + 420) % 700) - 50, 90, 26, sp_col_white());
+        sp_canvas_fill_circle(ce, ((c_offset + 450) % 700) - 50, 80, 32, sp_col_white());
+
+        mut mx: i32 = 0;
+        let mtn_col: i32 = sp_color_to_u32(sp_color(90, 140, 180, 255));
+        while (mx < 640) {
+            sp_canvas_fill_rect(ce, mx, 220 + ((mx % 60) / 3), 1, 260, mtn_col);
+            mx = mx + 1;
+        }
+    }
+
+    // 2. Tilemap Rendering with 4-bit Auto-Tiling
+    mut r: i32 = 0;
+    while (r < (map.rows - 2)) {
+        mut c: i32 = 0;
+        while (c < map.cols) {
+            let t: i32 = sp_tile_grid_get(map, c, r);
+            if (t > 0) {
+                let px: i32 = c * 16;
+                let py: i32 = r * 16;
+
+                if (t == 1) {
+                    let mask: i32 = sp_tile_grid_auto_mask_4bit(map, c, r, 1, 3);
+                    if ((mask & 1) == 0) {
+                        sp_sprite_blit(ce, atlas, 16, 0, 16, 16, px, py, false);
+                    } else {
+                        sp_sprite_blit(ce, atlas, 32, 0, 16, 16, px, py, false);
+                    }
+                } else if (t == 2) {
+                    sp_sprite_blit(ce, atlas, 32, 0, 16, 16, px, py, false);
+                } else if (t == 3) {
+                    sp_sprite_blit(ce, atlas, 48, 0, 16, 16, px, py, false);
+                } else if (t == 4) {
+                    sp_sprite_blit(ce, atlas, 64, 0, 16, 16, px, py, false);
+                } else if (t == 5) {
+                    sp_sprite_blit(ce, atlas, 80, 0, 16, 16, px, py, false);
+                } else if (t == 6) {
+                    sp_sprite_blit(ce, atlas, 96, 0, 16, 16, px, py, false);
+                } else if (t == 7) {
+                    sp_sprite_blit(ce, atlas, 112, 0, 16, 16, px, py, false);
+                } else if (t == 8) {
+                    sp_sprite_blit(ce, atlas, 80, 32, 16, 16, px, py, false);
+                } else if (t == 9) {
+                    sp_sprite_blit(ce, atlas, 96, 32, 16, 24, px, py - 8, false);
+                }
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    // 3. Moving Platform
+    if (g.platform.active) {
+        sp_sprite_blit(ce, atlas, 48, 32, 32, 12, g.platform.pos_x as i32, g.platform.pos_y as i32, false);
+    }
+
+    // 4. Enemies & Boss
+    if (g.enemy_1.active) {
+        let ex: i32 = g.enemy_1.pos_x as i32;
+        let ey: i32 = g.enemy_1.pos_y as i32;
+        sp_sprite_blit(ce, atlas, 48, 16, 16, 16, ex, ey, g.enemy_1.anim.flip_x);
+        if (g.enemy_1.ai_state == bf_ai_alert()) {
+            sp_canvas_draw_text(ce, ex + 4, ey - 14, "!", sp_col_yellow(), 1);
+        }
+    }
+    if (g.enemy_2.active) {
+        let ex: i32 = g.enemy_2.pos_x as i32;
+        let ey: i32 = g.enemy_2.pos_y as i32;
+        sp_sprite_blit(ce, atlas, 48, 16, 16, 16, ex, ey, g.enemy_2.anim.flip_x);
+        if (g.enemy_2.ai_state == bf_ai_alert()) {
+            sp_canvas_draw_text(ce, ex + 4, ey - 14, "!", sp_col_yellow(), 1);
+        }
+    }
+    if (g.drone.active) {
+        sp_sprite_blit(ce, atlas, 80, 16, 16, 16, g.drone.pos_x as i32, g.drone.pos_y as i32, g.drone.anim.flip_x);
+    }
+    if (g.turret.active) {
+        sp_sprite_blit(ce, atlas, 96, 16, 16, 16, g.turret.pos_x as i32, g.turret.pos_y as i32, false);
+    }
+    if (g.bullet.active) {
+        sp_sprite_blit(ce, atlas, 112, 32, 8, 8, g.bullet.pos_x as i32, g.bullet.pos_y as i32, false);
+    }
+    if (g.boss.active) {
+        let bx: i32 = g.boss.pos_x as i32;
+        let by: i32 = g.boss.pos_y as i32;
+        sp_sprite_blit(ce, atlas, 0, 32, 24, 32, bx, by, g.boss.anim.flip_x);
+        let bar_w: i32 = 40;
+        let hp_w: i32 = (bar_w * g.boss.health) / 8;
+        sp_canvas_fill_rect(ce, bx - 8, by - 8, bar_w, 4, sp_col_black());
+        mut boss_hp_col: i32 = bf_col_coin_gold();
+        if (g.boss.phase == 2) {
+            boss_hp_col = sp_col_red();
+        }
+        sp_canvas_fill_rect(ce, bx - 8, by - 8, hp_w, 4, boss_hp_col);
+    }
+
+    // 5. Player
+    let inv: bool = g.player.invincible_timer > (0.0 as f32);
+    mut show_player: bool = true;
+    if (inv) {
+        let flash_tick: i32 = ((g.player.invincible_timer * (15.0 as f32)) as i32) % 2;
+        show_player = (flash_tick == 0);
+    }
+    if (show_player) {
+        let pw: i32 = ((24.0 as f32) * g.player.squash_x) as i32;
+        let ph: i32 = ((32.0 as f32) * g.player.squash_y) as i32;
+        let px: i32 = (g.player.pos_x - (((pw - 24) / 2) as f32)) as i32;
+        let py: i32 = (g.player.pos_y - ((ph - 32) as f32)) as i32;
+        let coords: SpVec2i = bf_anim_get_atlas_coords(g.player.anim);
+        sp_sprite_blit_scaled(ce, atlas, coords.x, coords.y, 24, 32, px, py, pw, ph, g.player.anim.flip_x);
+    }
+
+    // 6. Reactive Particles
+    bf_render_particle(ce, g.p0); bf_render_particle(ce, g.p1);
+    bf_render_particle(ce, g.p2); bf_render_particle(ce, g.p3);
+    bf_render_particle(ce, g.p4); bf_render_particle(ce, g.p5);
+    bf_render_particle(ce, g.p6); bf_render_particle(ce, g.p7);
+    bf_render_particle(ce, g.p8); bf_render_particle(ce, g.p9);
+    bf_render_particle(ce, g.p10); bf_render_particle(ce, g.p11);
+    bf_render_particle(ce, g.p12); bf_render_particle(ce, g.p13);
+    bf_render_particle(ce, g.p14); bf_render_particle(ce, g.p15);
+
+    // 7. Framework-Owned SIMD 2D Dynamic Lighting Pass
+    if (g.has_lighting) {
+        sp_lightmap_clear(g.lightmap, 0.18 as f32, 0.20 as f32, 0.28 as f32);
+        let lantern = SpLight2D {
+            x: g.player.pos_x + (12.0 as f32),
+            y: g.player.pos_y + (16.0 as f32),
+            radius: 115.0 as f32,
+            r: 1.0 as f32, g: 0.95 as f32, b: 0.70 as f32,
+            intensity: 1.0 as f32,
+        };
+        let chk_glow = SpLight2D {
+            x: g.checkpoint_x + (8.0 as f32),
+            y: g.checkpoint_y + (8.0 as f32),
+            radius: 75.0 as f32,
+            r: 0.3 as f32, g: 1.0 as f32, b: 0.5 as f32,
+            intensity: 0.9 as f32,
+        };
+        sp_lightmap_accumulate_simd(g.lightmap, lantern);
+        sp_lightmap_accumulate_simd(g.lightmap, chk_glow);
+        sp_lightmap_apply_to_canvas(g.lightmap, ce);
+    }
+
+    // 8. Zero-Leak Top HUD Bar (rendered cleanly via reusable SpFmtBuf)
+    sp_canvas_fill_rect(ce, 0, 0, ce.width, 26, sp_color_to_u32(sp_color(15, 20, 30, 220)));
+    sp_canvas_draw_line(ce, 0, 26, ce.width, 26, sp_col_cyan());
+
+    mut h: i32 = 0;
+    while (h < g.player.health) {
+        sp_sprite_blit(ce, atlas, 64, 16, 16, 16, 10 + (h * 18), 5, false);
+        h = h + 1;
+    }
+
+    sp_sprite_blit(ce, atlas, 64, 0, 16, 16, 85, 5, false);
+    sp_fmt_reset(hud_buf);
+    sp_fmt_append_str(hud_buf, "X ");
+    sp_fmt_append_i32_pad2(hud_buf, g.coins);
+    sp_canvas_draw_fmt_buf(ce, 105, 9, hud_buf, bf_col_coin_gold(), 1);
+
+    sp_fmt_reset(hud_buf);
+    sp_fmt_append_str(hud_buf, "SCORE:");
+    sp_fmt_append_i32(hud_buf, g.score);
+    sp_canvas_draw_fmt_buf(ce, 160, 9, hud_buf, sp_col_white(), 1);
+
+    sp_canvas_draw_fmt_buf(ce, 230, 9, g.title_buf, sp_col_yellow(), 1);
+
+    sp_fmt_reset(hud_buf);
+    sp_fmt_append_str(hud_buf, "FPS:");
+    sp_fmt_append_i32(hud_buf, fps);
+    sp_fmt_append_str(hud_buf, " SIMD:SSE2/AVX CHIPTUNE:4CH");
+    sp_canvas_draw_fmt_buf(ce, 430, 9, hud_buf, sp_col_cyan(), 1);
+
+    // Bottom Help Banner
+    sp_canvas_fill_rect(ce, 0, 456, ce.width, 24, sp_color_to_u32(sp_color(15, 20, 30, 220)));
+    sp_canvas_draw_text(ce, 10, 463, "[A/D] MOVE  [SPACE] JUMP  [TAB] EDITOR  [F5] TEST  [M] MUTE  [F11] FULLSCREEN  [R] RESTART", sp_col_light_gray(), 1);
+
+    // Stage Clear / Game Over Overlays
+    if (g.is_level_cleared) {
+        sp_canvas_fill_rect(ce, 170, 180, 300, 100, sp_color_to_u32(sp_color(10, 30, 20, 240)));
+        sp_canvas_draw_rect(ce, 170, 180, 300, 100, sp_col_green());
+        sp_canvas_draw_text(ce, 230, 205, "STAGE CLEAR!", sp_col_yellow(), 2);
+        sp_canvas_draw_text(ce, 210, 245, "PRESS ENTER FOR NEXT LEVEL", sp_col_white(), 1);
+    } else if (g.is_game_over) {
+        sp_canvas_fill_rect(ce, 170, 180, 300, 100, sp_color_to_u32(sp_color(40, 10, 15, 240)));
+        sp_canvas_draw_rect(ce, 170, 180, 300, 100, sp_col_red());
+        sp_canvas_draw_text(ce, 240, 205, "GAME OVER", sp_col_red(), 2);
+        sp_canvas_draw_text(ce, 215, 245, "PRESS [R] TO TRY AGAIN", sp_col_white(), 1);
+    }
+}
+

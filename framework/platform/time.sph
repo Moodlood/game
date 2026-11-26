@@ -1,0 +1,67 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - High-Resolution Clock & Frame Timing
+// ============================================================================
+
+import "win32_ffi.sph";
+import "../core/runtime_ffi.sph";
+
+struct SpClock {
+    freq: i64,
+    start_ticks: i64,
+    prev_ticks: i64,
+    dt: f32,
+    total_time: f32,
+}
+
+fn sp_clock_create(): SpClock {
+    mut freq: i64 = 1 as i64;
+    mut now: i64 = 0 as i64;
+    unsafe {
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now);
+    }
+    if (freq <= (0 as i64)) { freq = 1 as i64; }
+    return SpClock {
+        freq: freq,
+        start_ticks: now,
+        prev_ticks: now,
+        dt: 0.0 as f32,
+        total_time: 0.0 as f32,
+    };
+}
+
+fn sp_clock_now_ticks(): i64 {
+    mut now: i64 = 0 as i64;
+    unsafe {
+        QueryPerformanceCounter(&now);
+    }
+    return now;
+}
+
+fn sp_clock_ticks_to_ms(clock: SpClock, delta_ticks: i64): f32 {
+    return ((delta_ticks as f32) / (clock.freq as f32)) * (1000.0 as f32);
+}
+
+fn sp_clock_tick(&clock: SpClock, max_dt: f32): f32 {
+    let cur: i64 = sp_clock_now_ticks();
+    let elapsed: i64 = cur - clock.prev_ticks;
+    clock.prev_ticks = cur;
+
+    mut dt: f32 = (elapsed as f32) / (clock.freq as f32);
+    if (dt < (0.0 as f32)) { dt = 0.0 as f32; }
+    if (dt > max_dt) { dt = max_dt; }
+    clock.dt = dt;
+    clock.total_time = clock.total_time + dt;
+    return dt;
+}
+
+fn sp_sleep_ms(ms: i32): void {
+    Sleep(ms);
+}
+
+fn sp_attach_parent_console(): void {
+    AttachConsole(-1);
+}
+

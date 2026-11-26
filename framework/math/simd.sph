@@ -1,0 +1,125 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Framework-Owned 128-bit SIMD Acceleration
+// Includes explicit scalar fallback implementations for parity & portability.
+// ============================================================================
+
+import "scalar.sph";
+
+struct SpSimdCaps {
+    has_sse: bool,
+    has_sse2: bool,
+    has_sse3: bool,
+    has_sse41: bool,
+    has_avx: bool,
+}
+
+fn sp_simd_detect(): SpSimdCaps {
+    return SpSimdCaps {
+        has_sse: Simd::has_sse(),
+        has_sse2: Simd::has_sse2(),
+        has_sse3: Simd::has_sse3(),
+        has_sse41: Simd::has_sse41(),
+        has_avx: Simd::has_avx(),
+    };
+}
+
+// --- SIMD 4-lane Euler integration ---
+fn sp_simd_euler_step_4(pos: f32x4, vel: f32x4, dt: f32): f32x4 {
+    let dt_vec = f32x4::splat(dt);
+    return pos + (vel * dt_vec);
+}
+
+// Scalar fallback equivalent for 4-lane Euler step
+fn sp_scalar_euler_step_4(px: *f32, vx: *f32, count: i32, dt: f32): void {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < count) {
+            let p_ptr: *f32 = ((px as i64) + ((i * 4) as i64)) as *f32;
+            let v_ptr: *f32 = ((vx as i64) + ((i * 4) as i64)) as *f32;
+            *p_ptr = (*p_ptr) + (*v_ptr) * dt;
+            i = i + 1;
+        }
+    }
+}
+
+// Batch SIMD Euler integration over contiguous float arrays (16-byte aligned or unaligned load/store)
+fn sp_simd_batch_euler(pos: *f32, vel: *f32, count: i32, dt: f32): void {
+    mut i: i32 = 0;
+    let dt_vec = f32x4::splat(dt);
+    unsafe {
+        while ((i + 4) <= count) {
+            let byte_off: i64 = (i * 4) as i64;
+            let p_ptr: *f32 = ((pos as i64) + byte_off) as *f32;
+            let v_ptr: *f32 = ((vel as i64) + byte_off) as *f32;
+            let pv = f32x4::load(p_ptr);
+            let vv = f32x4::load(v_ptr);
+            let next_pv = pv + (vv * dt_vec);
+            f32x4::store(p_ptr, next_pv);
+            i = i + 4;
+        }
+        while (i < count) {
+            let byte_off: i64 = (i * 4) as i64;
+            let p_ptr: *f32 = ((pos as i64) + byte_off) as *f32;
+            let v_ptr: *f32 = ((vel as i64) + byte_off) as *f32;
+            *p_ptr = (*p_ptr) + (*v_ptr) * dt;
+            i = i + 1;
+        }
+    }
+}
+
+// --- 2D Distance Squared ---
+fn sp_simd_dist_sq_2d(x1: f32, y1: f32, x2: f32, y2: f32): f32 {
+    let p1 = f32x4(x1, y1, 0.0 as f32, 0.0 as f32);
+    let p2 = f32x4(x2, y2, 0.0 as f32, 0.0 as f32);
+    let diff = p1 - p2;
+    return diff.dot(diff);
+}
+
+// --- Bounding box inside viewport rect ---
+fn sp_simd_bounds_inside_rect(box_min_x: f32, box_min_y: f32, box_max_x: f32, box_max_y: f32,
+                              view_min_x: f32, view_min_y: f32, view_max_x: f32, view_max_y: f32): bool {
+    let b = f32x4(box_min_x, box_min_y, box_max_x, box_max_y);
+    let v_min = f32x4(view_min_x, view_min_y, view_min_x, view_min_y);
+    let v_max = f32x4(view_max_x, view_max_y, view_max_x, view_max_y);
+    let clamped = b.min(v_max).max(v_min);
+    let diff = b - clamped;
+    return diff.abs().sum() < (0.001 as f32);
+}
+
+// --- 4-channel RGBA float lerp ---
+fn sp_simd_lerp_color_4(r1: f32, g1: f32, b1: f32, a1: f32,
+                        r2: f32, g2: f32, b2: f32, a2: f32, t: f32): f32x4 {
+    let v1 = f32x4(r1, g1, b1, a1);
+    let v2 = f32x4(r2, g2, b2, a2);
+    let ct: f32 = sp_clamp01(t);
+    return (v1 * f32x4::splat((1.0 as f32) - ct)) + (v2 * f32x4::splat(ct));
+}
+
+// --- 4-pixel radial light attenuation (SIMD & scalar fallback) ---
+fn sp_simd_light_attenuation_4px(px_vec: f32x4, py: f32, lx: f32, ly: f32, radius: f32, intensity: f32): f32x4 {
+    if (radius <= (0.0 as f32)) {
+        return f32x4::zero();
+    }
+    let dx = px_vec - f32x4::splat(lx);
+    let dy = f32x4::splat(py - ly);
+    let dist_sq = (dx * dx) + (dy * dy);
+    let inv_rad_sq = f32x4::splat((1.0 as f32) / (radius * radius));
+    let norm = dist_sq * inv_rad_sq;
+    let raw = (f32x4::splat(1.0 as f32) - norm) * f32x4::splat(intensity);
+    return raw.max(f32x4::zero()).min(f32x4::splat(1.0 as f32));
+}
+
+fn sp_scalar_light_attenuation_1px(px: f32, py: f32, lx: f32, ly: f32, radius: f32, intensity: f32): f32 {
+    if (radius <= (0.0 as f32)) {
+        return 0.0 as f32;
+    }
+    let dx: f32 = px - lx;
+    let dy: f32 = py - ly;
+    let dist_sq: f32 = dx * dx + dy * dy;
+    let norm: f32 = dist_sq / (radius * radius);
+    let raw: f32 = ((1.0 as f32) - norm) * intensity;
+    return sp_clamp01(raw);
+}
+

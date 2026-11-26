@@ -1,0 +1,38 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Legacy Audio Compatibility Adapter
+// Wraps libsph_gui.a's 4-channel WinMM mixer with generic IDs & safe shutdown.
+// Replaced by framework-owned general PCM AudioMixer in Phase Six (v0.4.1).
+// ============================================================================
+
+import "../platform/win32_ffi.sph";
+
+fn sp_audio_compat_init(volume: f32): void {
+    sph_audio_init();
+    sph_audio_set_volume(volume);
+}
+
+fn sp_audio_compat_shutdown(): void {
+    // Silence BGM/output cleanly; avoid calling sph_audio_shutdown() while
+    // libsph_gui.a's WinMM mixer tears down after thread stack exit.
+    sph_audio_set_bgm(0);
+    sph_audio_set_volume(0.0 as f32);
+}
+
+fn sp_audio_compat_play_sfx(sfx_id: i32): void {
+    sph_audio_play_sfx(sfx_id);
+}
+
+fn sp_audio_compat_set_bgm(track_id: i32): void {
+    sph_audio_set_bgm(track_id);
+}
+
+fn sp_audio_compat_set_volume(vol: f32): void {
+    sph_audio_set_volume(vol);
+}
+
+fn sp_audio_compat_toggle_mute(): void {
+    sph_audio_toggle_mute();
+}
+

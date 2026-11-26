@@ -1,0 +1,7 @@
+package=bigfoot
+version=1.0.0
+entry=games/bigfoot/main.sph
+opt=-O0
+debug_symbols=False
+exe_bytes=1152512
+icon_present=True

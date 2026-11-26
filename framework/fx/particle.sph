@@ -1,0 +1,85 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Generic Particle Primitives
+// ============================================================================
+
+struct SpParticleConfig {
+    gravity_x: f32,
+    gravity_y: f32,
+    drag: f32,
+}
+
+fn sp_particle_config_default(): SpParticleConfig {
+    return SpParticleConfig {
+        gravity_x: 0.0 as f32,
+        gravity_y: 400.0 as f32,
+        drag: 0.98 as f32,
+    };
+}
+
+struct SpParticle {
+    pos_x: f32,
+    pos_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    life: f32,
+    max_life: f32,
+    color: i32,
+    active: bool,
+}
+
+fn sp_particle_inactive(): SpParticle {
+    return SpParticle {
+        pos_x: 0.0 as f32,
+        pos_y: 0.0 as f32,
+        vel_x: 0.0 as f32,
+        vel_y: 0.0 as f32,
+        life: 0.0 as f32,
+        max_life: 0.0 as f32,
+        color: 0,
+        active: false,
+    };
+}
+
+fn sp_particle_create(x: f32, y: f32, vx: f32, vy: f32, life: f32, color: i32): SpParticle {
+    return SpParticle {
+        pos_x: x,
+        pos_y: y,
+        vel_x: vx,
+        vel_y: vy,
+        life: life,
+        max_life: life,
+        color: color,
+        active: true,
+    };
+}
+
+fn sp_particle_update(p: SpParticle, cfg: SpParticleConfig, dt: f32): SpParticle {
+    if (!p.active) {
+        return p;
+    }
+    let next_life: f32 = p.life - dt;
+    if (next_life <= (0.0 as f32)) {
+        return SpParticle {
+            pos_x: p.pos_x, pos_y: p.pos_y,
+            vel_x: 0.0 as f32, vel_y: 0.0 as f32,
+            life: 0.0 as f32, max_life: p.max_life,
+            color: p.color, active: false,
+        };
+    }
+
+    let next_vx: f32 = (p.vel_x + cfg.gravity_x * dt) * cfg.drag;
+    let next_vy: f32 = p.vel_y + cfg.gravity_y * dt;
+    return SpParticle {
+        pos_x: p.pos_x + next_vx * dt,
+        pos_y: p.pos_y + next_vy * dt,
+        vel_x: next_vx,
+        vel_y: next_vy,
+        life: next_life,
+        max_life: p.max_life,
+        color: p.color,
+        active: true,
+    };
+}
+

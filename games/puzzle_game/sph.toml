@@ -1,0 +1,16 @@
+[project]
+name = "puzzle-game"
+version = "1.0.0"
+entry = "main.sph"
+
+[compiler]
+language_version = "0.1"
+
+[target]
+triple = "x86_64-windows"
+
+[build]
+mode = "release"
+optimization = "0"
+subsystem = "windows"
+

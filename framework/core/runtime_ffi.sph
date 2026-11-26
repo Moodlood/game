@@ -1,0 +1,70 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Core Runtime FFI Bindings
+// Centralized declarations for SantientPHP slab allocator, strings, time & CRT I/O
+// ============================================================================
+
+// Slab Allocator & Memory Diagnostics
+extern "C" fn sph_alloc(size: i64): *void;
+extern "C" fn sph_free(ptr: *void): void;
+extern "C" fn sph_alloc_count(): i64;
+extern "C" fn sph_free_count(): i64;
+extern "C" fn sph_current_bytes(): i64;
+extern "C" fn sph_peak_bytes(): i64;
+extern "C" fn sph_mem_reset_stats(): void;
+extern "C" fn sph_mem_dump_leaks(): void;
+extern "C" fn sph_mem_validate_ptr(ptr: *void): i32;
+
+// Runtime Panic & Exit
+extern "C" fn sph_panic(msg: string): void;
+extern "C" fn sph_process_exit(code: i32): void;
+
+// Strings (read-only zero-alloc queries + slice/file helpers)
+extern "C" fn sph_string_len(s: string): i64;
+extern "C" fn sph_string_slice(s: string, start: i64, len: i64): string;
+extern "C" fn sph_string_char_at(s: string, index: i64): i32;
+
+// Filesystem
+extern "C" fn sph_file_exists(path: string): i32;
+extern "C" fn sph_file_read(path: string): string;
+extern "C" fn sph_file_write(path: string, content: string): i32;
+extern "C" fn sph_file_append(path: string, content: string): i32;
+extern "C" fn sph_file_delete(path: string): i32;
+
+// Time
+extern "C" fn sph_time_millis(): i64;
+extern "C" fn sph_time_micros(): i64;
+
+// Standard C Runtime I/O (zero-allocation *u8 output)
+extern "C" fn puts(s: *u8): i32;
+extern "C" fn fopen(path: string, mode: string): *void;
+extern "C" fn fgets(buf: *u8, max_count: i32, stream: *void): *u8;
+extern "C" fn fread(ptr: *void, size: i64, count: i64, stream: *void): i64;
+extern "C" fn fwrite(ptr: *void, size: i64, count: i64, stream: *void): i64;
+extern "C" fn fseek(stream: *void, offset: i64, origin: i32): i32;
+extern "C" fn ftell(stream: *void): i64;
+extern "C" fn fclose(stream: *void): i32;
+extern "C" fn memcpy(dst: *void, src: *void, count: i64): *void;
+extern "C" fn memset(dst: *void, val: i32, count: i64): *void;
+
+// Byte-exact aligned 32-bit word accessors (immune to *u8 multi-byte load/store codegen)
+fn sp_byte_get(base: *void, offset: i64): i32 {
+    unsafe {
+        let aligned: i64 = offset & ~(3 as i64);
+        let shift: i32 = ((offset & (3 as i64)) as i32) * 8;
+        let word: i32 = *(((base as i64) + aligned) as *i32);
+        return (word >> shift) & 255;
+    }
+}
+
+fn sp_byte_set(base: *void, offset: i64, val: i32): void {
+    unsafe {
+        let aligned: i64 = offset & ~(3 as i64);
+        let shift: i32 = ((offset & (3 as i64)) as i32) * 8;
+        let ptr32: *i32 = ((base as i64) + aligned) as *i32;
+        let mask: i32 = ~(255 << shift);
+        *ptr32 = ((*ptr32) & mask) | ((val & 255) << shift);
+    }
+}
+

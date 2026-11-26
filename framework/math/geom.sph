@@ -1,0 +1,196 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Geometry & Bounding Volumes
+// Rectangles, Bounding Boxes, Circles, Line Segments, Overlap & Distance Queries
+// ============================================================================
+
+import "scalar.sph";
+import "vec.sph";
+
+struct SpRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+struct SpRecti {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+struct SpBounds {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+struct SpCircle {
+    x: f32,
+    y: f32,
+    radius: f32,
+}
+
+struct SpSegment {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+}
+
+// --- SpRect / SpRecti ---
+
+fn sp_rect(x: f32, y: f32, w: f32, h: f32): SpRect {
+    return SpRect { x: x, y: y, w: w, h: h };
+}
+
+fn sp_recti(x: i32, y: i32, w: i32, h: i32): SpRecti {
+    return SpRecti { x: x, y: y, w: w, h: h };
+}
+
+fn sp_rect_contains(r: SpRect, px: f32, py: f32): bool {
+    return px >= r.x && px <= (r.x + r.w) && py >= r.y && py <= (r.y + r.h);
+}
+
+fn sp_rect_intersects(a: SpRect, b: SpRect): bool {
+    if ((a.x + a.w) <= b.x || a.x >= (b.x + b.w)) { return false; }
+    if ((a.y + a.h) <= b.y || a.y >= (b.y + b.h)) { return false; }
+    return true;
+}
+
+fn sp_rect_to_bounds(r: SpRect): SpBounds {
+    return SpBounds { min_x: r.x, min_y: r.y, max_x: r.x + r.w, max_y: r.y + r.h };
+}
+
+// --- SpBounds ---
+
+fn sp_bounds(min_x: f32, min_y: f32, max_x: f32, max_y: f32): SpBounds {
+    return SpBounds { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y };
+}
+
+fn sp_bounds_from_rect(x: f32, y: f32, w: f32, h: f32): SpBounds {
+    return SpBounds { min_x: x, min_y: y, max_x: x + w, max_y: y + h };
+}
+
+fn sp_bounds_center(b: SpBounds): SpVec2 {
+    return SpVec2 {
+        x: (b.min_x + b.max_x) * (0.5 as f32),
+        y: (b.min_y + b.max_y) * (0.5 as f32),
+    };
+}
+
+fn sp_bounds_intersects(a: SpBounds, b: SpBounds): bool {
+    if (a.max_x <= b.min_x || a.min_x >= b.max_x) { return false; }
+    if (a.max_y <= b.min_y || a.min_y >= b.max_y) { return false; }
+    return true;
+}
+
+fn sp_bounds_contains_point(b: SpBounds, px: f32, py: f32): bool {
+    return px >= b.min_x && px <= b.max_x && py >= b.min_y && py <= b.max_y;
+}
+
+fn sp_bounds_union(a: SpBounds, b: SpBounds): SpBounds {
+    return SpBounds {
+        min_x: sp_min_f32(a.min_x, b.min_x),
+        min_y: sp_min_f32(a.min_y, b.min_y),
+        max_x: sp_max_f32(a.max_x, b.max_x),
+        max_y: sp_max_f32(a.max_y, b.max_y),
+    };
+}
+
+fn sp_bounds_expand(b: SpBounds, pad: f32): SpBounds {
+    return SpBounds {
+        min_x: b.min_x - pad,
+        min_y: b.min_y - pad,
+        max_x: b.max_x + pad,
+        max_y: b.max_y + pad,
+    };
+}
+
+fn sp_bounds_closest_point(b: SpBounds, px: f32, py: f32): SpVec2 {
+    return SpVec2 {
+        x: sp_clamp_f32(px, b.min_x, b.max_x),
+        y: sp_clamp_f32(py, b.min_y, b.max_y),
+    };
+}
+
+// --- SpCircle ---
+
+fn sp_circle(x: f32, y: f32, radius: f32): SpCircle {
+    return SpCircle { x: x, y: y, radius: radius };
+}
+
+fn sp_circle_contains_point(c: SpCircle, px: f32, py: f32): bool {
+    let dx: f32 = px - c.x;
+    let dy: f32 = py - c.y;
+    return (dx * dx + dy * dy) <= (c.radius * c.radius);
+}
+
+fn sp_circle_intersects(a: SpCircle, b: SpCircle): bool {
+    let dx: f32 = b.x - a.x;
+    let dy: f32 = b.y - a.y;
+    let r_sum: f32 = a.radius + b.radius;
+    return (dx * dx + dy * dy) <= (r_sum * r_sum);
+}
+
+fn sp_circle_intersects_bounds(c: SpCircle, b: SpBounds): bool {
+    let cp: SpVec2 = sp_bounds_closest_point(b, c.x, c.y);
+    let dx: f32 = c.x - cp.x;
+    let dy: f32 = c.y - cp.y;
+    return (dx * dx + dy * dy) <= (c.radius * c.radius);
+}
+
+// --- SpSegment ---
+
+fn sp_segment(ax: f32, ay: f32, bx: f32, by: f32): SpSegment {
+    return SpSegment { ax: ax, ay: ay, bx: bx, by: by };
+}
+
+fn sp_segment_length(s: SpSegment): f32 {
+    let dx: f32 = s.bx - s.ax;
+    let dy: f32 = s.by - s.ay;
+    return sp_sqrt(dx * dx + dy * dy);
+}
+
+fn sp_segment_closest_point(s: SpSegment, px: f32, py: f32): SpVec2 {
+    let abx: f32 = s.bx - s.ax;
+    let aby: f32 = s.by - s.ay;
+    let len_sq: f32 = abx * abx + aby * aby;
+    if (len_sq < sp_epsilon()) {
+        return SpVec2 { x: s.ax, y: s.ay };
+    }
+    let apx: f32 = px - s.ax;
+    let apy: f32 = py - s.ay;
+    let t: f32 = sp_clamp01((apx * abx + apy * aby) / len_sq);
+    return SpVec2 { x: s.ax + abx * t, y: s.ay + aby * t };
+}
+
+fn sp_segment_distance_to_point(s: SpSegment, px: f32, py: f32): f32 {
+    let cp: SpVec2 = sp_segment_closest_point(s, px, py);
+    return sp_vec2_dist(cp, SpVec2 { x: px, y: py });
+}
+
+fn sp_segment_intersects_segment(s1: SpSegment, s2: SpSegment): bool {
+    let d1x: f32 = s1.bx - s1.ax;
+    let d1y: f32 = s1.by - s1.ay;
+    let d2x: f32 = s2.bx - s2.ax;
+    let d2y: f32 = s2.by - s2.ay;
+    let denom: f32 = d1x * d2y - d1y * d2x;
+    if (sp_abs_f32(denom) < sp_epsilon()) {
+        return false;
+    }
+    let qpx: f32 = s2.ax - s1.ax;
+    let qpy: f32 = s2.ay - s1.ay;
+    let t: f32 = (qpx * d2y - qpy * d2x) / denom;
+    let u: f32 = (qpx * d1y - qpy * d1x) / denom;
+    return t >= (0.0 as f32) && t <= (1.0 as f32) && u >= (0.0 as f32) && u <= (1.0 as f32);
+}
+
+fn sp_segment_intersects_circle(s: SpSegment, c: SpCircle): bool {
+    return sp_segment_distance_to_point(s, c.x, c.y) <= c.radius;
+}
+

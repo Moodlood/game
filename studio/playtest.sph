@@ -1,0 +1,191 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Playtest & Runtime Debugger (v0.6.0)
+// Play / Pause / StepFrame / Restart state machine, physics/nav debug draw
+// overlays, live console log stream, and profiler telemetry strip.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+import "../framework/core/fmt.sph";
+import "../framework/math/color.sph";
+import "../framework/gfx/backend.sph";
+import "../framework/physics/world.sph";
+import "../framework/gameplay/nav.sph";
+
+fn sp_play_edit(): i32    { return 0; }
+fn sp_play_running(): i32 { return 1; }
+fn sp_play_paused(): i32  { return 2; }
+
+struct SpStudioPlayState {
+    mode: i32,
+    step_pending: bool,
+    sim_time: f32,
+    sim_frames: i32,
+    show_colliders: bool,
+    show_nav_grid: bool,
+    last_frame_ms: f32,
+    draw_calls: i32,
+    entity_count: i32,
+}
+
+fn sp_studio_play_create(): *SpStudioPlayState {
+    unsafe {
+        let ps: *SpStudioPlayState = sph_alloc(sizeof(SpStudioPlayState) as i64) as *SpStudioPlayState;
+        memset(ps as *void, 0, sizeof(SpStudioPlayState) as i64);
+        (*ps).mode = sp_play_edit();
+        (*ps).show_colliders = true;
+        (*ps).show_nav_grid = false;
+        return ps;
+    }
+}
+
+fn sp_studio_play_destroy(ps: *SpStudioPlayState): void {
+    unsafe {
+        if ((ps as i64) == (0 as i64)) { return; }
+        sph_free(ps as *void);
+    }
+}
+
+fn sp_studio_play_start(ps: *SpStudioPlayState): void {
+    unsafe { if ((ps as i64) != (0 as i64)) { (*ps).mode = sp_play_running(); } }
+}
+
+fn sp_studio_play_pause(ps: *SpStudioPlayState): void {
+    unsafe { if ((ps as i64) != (0 as i64)) { (*ps).mode = sp_play_paused(); } }
+}
+
+fn sp_studio_play_step(ps: *SpStudioPlayState): void {
+    unsafe {
+        if ((ps as i64) != (0 as i64)) {
+            (*ps).mode = sp_play_paused();
+            (*ps).step_pending = true;
+        }
+    }
+}
+
+fn sp_studio_play_restart(ps: *SpStudioPlayState): void {
+    unsafe {
+        if ((ps as i64) != (0 as i64)) {
+            (*ps).sim_time = 0.0 as f32;
+            (*ps).sim_frames = 0;
+            (*ps).step_pending = false;
+            (*ps).mode = sp_play_running();
+        }
+    }
+}
+
+fn sp_studio_play_stop(ps: *SpStudioPlayState): void {
+    unsafe {
+        if ((ps as i64) != (0 as i64)) {
+            (*ps).mode = sp_play_edit();
+            (*ps).sim_time = 0.0 as f32;
+            (*ps).sim_frames = 0;
+            (*ps).step_pending = false;
+        }
+    }
+}
+
+fn sp_studio_should_tick_sim(ps: *SpStudioPlayState): bool {
+    unsafe {
+        if ((ps as i64) == (0 as i64)) { return false; }
+        if ((*ps).mode == sp_play_running()) { return true; }
+        if ((*ps).mode == sp_play_paused() && (*ps).step_pending) {
+            (*ps).step_pending = false;
+            return true;
+        }
+        return false;
+    }
+}
+
+// Live Console Log Ring Buffer (16 lines x 96 bytes)
+struct SpStudioLogStream {
+    cap: i32,
+    count: i32,
+    head: i32,
+    lines: *void, // 16 * 96 bytes
+    lens: *i32,
+}
+
+fn sp_studio_log_create(): *SpStudioLogStream {
+    unsafe {
+        let ls: *SpStudioLogStream = sph_alloc(sizeof(SpStudioLogStream) as i64) as *SpStudioLogStream;
+        memset(ls as *void, 0, sizeof(SpStudioLogStream) as i64);
+        (*ls).cap = 16;
+        (*ls).lines = sph_alloc((16 * 96) as i64);
+        (*ls).lens = sph_alloc((16 * 4) as i64) as *i32;
+        memset((*ls).lines, 0, (16 * 96) as i64);
+        memset((*ls).lens as *void, 0, (16 * 4) as i64);
+        return ls;
+    }
+}
+
+fn sp_studio_log_destroy(ls: *SpStudioLogStream): void {
+    unsafe {
+        if ((ls as i64) == (0 as i64)) { return; }
+        if (((*ls).lines as i64) != (0 as i64)) { sph_free((*ls).lines); }
+        if (((*ls).lens as i64) != (0 as i64)) { sph_free((*ls).lens as *void); }
+        sph_free(ls as *void);
+    }
+}
+
+fn sp_studio_log_push(ls: *SpStudioLogStream, msg: string): void {
+    unsafe {
+        if ((ls as i64) == (0 as i64)) { return; }
+        let slot: i32 = (*ls).head;
+        let dst: *void = (((*ls).lines as i64) + ((slot as i64) * (96 as i64))) as *void;
+        let n: i64 = sph_string_len(msg);
+        mut w: i32 = 0;
+        mut i: i64 = 0 as i64;
+        while (i < n && w < 94) {
+            sp_byte_set(dst, w as i64, sph_string_char_at(msg, i));
+            w = w + 1;
+            i = i + (1 as i64);
+        }
+        sp_byte_set(dst, w as i64, 0);
+        let lp: *i32 = (((*ls).lens as i64) + ((slot as i64) * (4 as i64))) as *i32;
+        *lp = w;
+        (*ls).head = (slot + 1) % (*ls).cap;
+        if ((*ls).count < (*ls).cap) { (*ls).count = (*ls).count + 1; }
+    }
+}
+
+// Debug Draw Overlays for Physics Colliders & NavGrid
+fn sp_studio_draw_debug_overlays(ps: *SpStudioPlayState, pw: *SpPhysicsWorld, nav: *SpNavGrid, backend: SpRenderBackend): i32 {
+    unsafe {
+        if ((ps as i64) == (0 as i64)) { return 0; }
+        mut drawn: i32 = 0;
+        if ((*ps).show_colliders && (pw as i64) != (0 as i64)) {
+            let col_green: i32 = sp_color_to_u32(sp_color(40, 230, 90, 220));
+            let bsz: i64 = sizeof(SpRigidBody2D) as i64;
+            mut i: i32 = 0;
+            while (i < (*pw).body_cap) {
+                let bp: *SpRigidBody2D = (((*pw).bodies as i64) + ((i as i64) * bsz)) as *SpRigidBody2D;
+                if ((*bp).used && (*bp).active) {
+                    let q = sp_quad_cmd((*bp).x - (16.0 as f32), (*bp).y - (16.0 as f32), 32.0 as f32, 32.0 as f32, col_green, false);
+                    backend.draw_quad(&q);
+                    drawn = drawn + 1;
+                }
+                i = i + 1;
+            }
+        }
+        if ((*ps).show_nav_grid && (nav as i64) != (0 as i64)) {
+            let col_red: i32 = sp_color_to_u32(sp_color(240, 70, 70, 140));
+            let cs: f32 = (*nav).cell_size;
+            mut r: i32 = 0;
+            while (r < (*nav).rows) {
+                mut c: i32 = 0;
+                while (c < (*nav).cols) {
+                    if (sp_nav_get_cost(nav, c, r) == 0) {
+                        let q = sp_quad_cmd((c as f32) * cs, (r as f32) * cs, cs, cs, col_red, true);
+                        backend.draw_quad(&q);
+                        drawn = drawn + 1;
+                    }
+                    c = c + 1;
+                }
+                r = r + 1;
+            }
+        }
+        return drawn;
+    }
+}

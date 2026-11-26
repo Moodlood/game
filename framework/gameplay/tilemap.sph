@@ -1,0 +1,244 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Multi-Layer Chunked Tilemap
+// Supports 4 layers (Background, Collision, Foreground, Metadata), 16x16 dirty
+// chunks for viewport culling, animated tile cycles, and 4/8-bit auto-tiling.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/geom.sph";
+import "../gfx/sprite_batch.sph";
+
+fn sp_tmap_layer_bg(): i32        { return 0; }
+fn sp_tmap_layer_collision(): i32 { return 1; }
+fn sp_tmap_layer_fg(): i32        { return 2; }
+fn sp_tmap_layer_meta(): i32      { return 3; }
+
+struct SpTileChunk {
+    dirty: bool,
+    non_empty: i32,
+}
+
+struct SpAnimTileDef {
+    used: bool,
+    base_tile: i32,
+    frame_count: i32,
+    frame_duration: f32,
+}
+
+struct SpTilemap {
+    cols: i32,
+    rows: i32,
+    tile_w: i32,
+    tile_h: i32,
+    texture_id: i32,
+    tileset_cols: i32,
+
+    chunk_cols: i32,
+    chunk_rows: i32,
+    chunks: *SpTileChunk, // [4 * chunk_cols * chunk_rows]
+    tiles: *i32,          // [4 * cols * rows]
+
+    anim_count: i32,
+    anim_defs: *SpAnimTileDef, // [32]
+    anim_time: f32,
+}
+
+fn sp_tilemap_create(cols: i32, rows: i32, tile_w: i32, tile_h: i32, tex_id: i32, ts_cols: i32): SpTilemap {
+    mut c: i32 = cols; if (c < 1) { c = 1; }
+    mut r: i32 = rows; if (r < 1) { r = 1; }
+    let cc: i32 = (c + 15) / 16;
+    let cr: i32 = (r + 15) / 16;
+    let tbytes: i64 = ((4 as i64) * (c as i64) * (r as i64)) * (4 as i64);
+    let csz: i64 = sizeof(SpTileChunk) as i64;
+    let cbytes: i64 = ((4 as i64) * (cc as i64) * (cr as i64)) * csz;
+    let asz: i64 = sizeof(SpAnimTileDef) as i64;
+
+    unsafe {
+        let tmem: *i32 = sph_alloc(tbytes) as *i32;
+        let cmem: *SpTileChunk = sph_alloc(cbytes) as *SpTileChunk;
+        let amem: *SpAnimTileDef = sph_alloc((32 as i64) * asz) as *SpAnimTileDef;
+        memset(tmem as *void, 0, tbytes);
+
+        let total_chunks: i32 = 4 * cc * cr;
+        mut i: i32 = 0;
+        while (i < total_chunks) {
+            let cp: *SpTileChunk = ((cmem as i64) + ((i as i64) * csz)) as *SpTileChunk;
+            (*cp).dirty = false;
+            (*cp).non_empty = 0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 32) {
+            let ap: *SpAnimTileDef = ((amem as i64) + ((i as i64) * asz)) as *SpAnimTileDef;
+            (*ap).used = false;
+            i = i + 1;
+        }
+
+        return SpTilemap {
+            cols: c, rows: r, tile_w: tile_w, tile_h: tile_h,
+            texture_id: tex_id, tileset_cols: sp_max_i32(ts_cols, 1),
+            chunk_cols: cc, chunk_rows: cr, chunks: cmem, tiles: tmem,
+            anim_count: 0, anim_defs: amem, anim_time: 0.0 as f32,
+        };
+    }
+}
+
+fn sp_tilemap_destroy(&tm: SpTilemap): void {
+    unsafe {
+        if ((tm.tiles as i64) != (0 as i64)) { sph_free(tm.tiles as *void); tm.tiles = 0 as *i32; }
+        if ((tm.chunks as i64) != (0 as i64)) { sph_free(tm.chunks as *void); tm.chunks = 0 as *SpTileChunk; }
+        if ((tm.anim_defs as i64) != (0 as i64)) { sph_free(tm.anim_defs as *void); tm.anim_defs = 0 as *SpAnimTileDef; }
+    }
+}
+
+fn sp_tilemap_get(tm: *SpTilemap, layer: i32, col: i32, row: i32): i32 {
+    unsafe {
+        if (layer < 0 || layer >= 4 || col < 0 || col >= (*tm).cols || row < 0 || row >= (*tm).rows) {
+            return 0;
+        }
+        let layer_stride: i64 = ((*tm).cols as i64) * ((*tm).rows as i64);
+        let idx: i64 = ((layer as i64) * layer_stride) + ((row as i64) * ((*tm).cols as i64)) + (col as i64);
+        return *(((((*tm).tiles) as i64) + (idx * (4 as i64))) as *i32);
+    }
+}
+
+fn sp_tilemap_set(tm: *SpTilemap, layer: i32, col: i32, row: i32, tile_id: i32): void {
+    unsafe {
+        if (layer < 0 || layer >= 4 || col < 0 || col >= (*tm).cols || row < 0 || row >= (*tm).rows) {
+            return;
+        }
+        let layer_stride: i64 = ((*tm).cols as i64) * ((*tm).rows as i64);
+        let idx: i64 = ((layer as i64) * layer_stride) + ((row as i64) * ((*tm).cols as i64)) + (col as i64);
+        let tp: *i32 = (((*tm).tiles as i64) + (idx * (4 as i64))) as *i32;
+        let old_id: i32 = *tp;
+        if (old_id == tile_id) { return; }
+        *tp = tile_id;
+
+        let cx: i32 = col / 16;
+        let cy: i32 = row / 16;
+        let cl_stride: i64 = ((*tm).chunk_cols as i64) * ((*tm).chunk_rows as i64);
+        let cidx: i64 = ((layer as i64) * cl_stride) + ((cy as i64) * ((*tm).chunk_cols as i64)) + (cx as i64);
+        let cp: *SpTileChunk = (((*tm).chunks as i64) + (cidx * (sizeof(SpTileChunk) as i64))) as *SpTileChunk;
+        (*cp).dirty = true;
+        if (old_id == 0 && tile_id != 0) { (*cp).non_empty = (*cp).non_empty + 1; }
+        else if (old_id != 0 && tile_id == 0 && (*cp).non_empty > 0) { (*cp).non_empty = (*cp).non_empty - 1; }
+    }
+}
+
+// 4-bit cardinal auto-tile mask: N=1, E=2, S=4, W=8
+fn sp_tilemap_autotile_mask4(tm: *SpTilemap, layer: i32, col: i32, row: i32, target_id: i32): i32 {
+    mut mask: i32 = 0;
+    if (sp_tilemap_get(tm, layer, col, row - 1) == target_id) { mask = mask | 1; }
+    if (sp_tilemap_get(tm, layer, col + 1, row) == target_id) { mask = mask | 2; }
+    if (sp_tilemap_get(tm, layer, col, row + 1) == target_id) { mask = mask | 4; }
+    if (sp_tilemap_get(tm, layer, col - 1, row) == target_id) { mask = mask | 8; }
+    return mask;
+}
+
+// 8-bit neighbor auto-tile mask: N=1, NE=2, E=4, SE=8, S=16, SW=32, W=64, NW=128
+fn sp_tilemap_autotile_mask8(tm: *SpTilemap, layer: i32, col: i32, row: i32, target_id: i32): i32 {
+    mut mask: i32 = 0;
+    if (sp_tilemap_get(tm, layer, col, row - 1) == target_id) { mask = mask | 1; }
+    if (sp_tilemap_get(tm, layer, col + 1, row - 1) == target_id) { mask = mask | 2; }
+    if (sp_tilemap_get(tm, layer, col + 1, row) == target_id) { mask = mask | 4; }
+    if (sp_tilemap_get(tm, layer, col + 1, row + 1) == target_id) { mask = mask | 8; }
+    if (sp_tilemap_get(tm, layer, col, row + 1) == target_id) { mask = mask | 16; }
+    if (sp_tilemap_get(tm, layer, col - 1, row + 1) == target_id) { mask = mask | 32; }
+    if (sp_tilemap_get(tm, layer, col - 1, row) == target_id) { mask = mask | 64; }
+    if (sp_tilemap_get(tm, layer, col - 1, row - 1) == target_id) { mask = mask | 128; }
+    return mask;
+}
+
+fn sp_tilemap_add_anim_tile(tm: *SpTilemap, base_tile: i32, frame_count: i32, frame_dur: f32): void {
+    unsafe {
+        if ((*tm).anim_count >= 32 || frame_count <= 1 || frame_dur <= (0.0 as f32)) { return; }
+        let ap: *SpAnimTileDef = (((*tm).anim_defs as i64) + (((*tm).anim_count as i64) * (sizeof(SpAnimTileDef) as i64))) as *SpAnimTileDef;
+        (*ap).used = true;
+        (*ap).base_tile = base_tile;
+        (*ap).frame_count = frame_count;
+        (*ap).frame_duration = frame_dur;
+        (*tm).anim_count = (*tm).anim_count + 1;
+    }
+}
+
+fn sp_tilemap_update(tm: *SpTilemap, dt: f32): void {
+    unsafe { (*tm).anim_time = (*tm).anim_time + dt; }
+}
+
+fn sp_tilemap_resolve_tile(tm: *SpTilemap, tile_id: i32): i32 {
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*tm).anim_count) {
+            let ap: *SpAnimTileDef = (((*tm).anim_defs as i64) + ((i as i64) * (sizeof(SpAnimTileDef) as i64))) as *SpAnimTileDef;
+            if ((*ap).used && (*ap).base_tile == tile_id) {
+                let frame: i32 = (sp_floor((*tm).anim_time / (*ap).frame_duration) as i32) % (*ap).frame_count;
+                return tile_id + frame;
+            }
+            i = i + 1;
+        }
+        return tile_id;
+    }
+}
+
+// Viewport-culled chunked rendering (returns number of tiles submitted)
+fn sp_tilemap_render_layer(tm: *SpTilemap, batch: *SpSpriteBatch, layer: i32, view_rect: SpRect): i32 {
+    unsafe {
+        if (layer < 0 || layer >= 4 || (*tm).tile_w <= 0 || (*tm).tile_h <= 0) { return 0; }
+        let min_c: i32 = sp_max_i32(0, sp_floor(sp_max_f32(0.0 as f32, view_rect.x) / ((*tm).tile_w as f32)) as i32);
+        let min_r: i32 = sp_max_i32(0, sp_floor(sp_max_f32(0.0 as f32, view_rect.y) / ((*tm).tile_h as f32)) as i32);
+        let max_c: i32 = sp_min_i32((*tm).cols - 1, sp_floor(sp_max_f32(0.0 as f32, view_rect.x + view_rect.w) / ((*tm).tile_w as f32)) as i32);
+        let max_r: i32 = sp_min_i32((*tm).rows - 1, sp_floor(sp_max_f32(0.0 as f32, view_rect.y + view_rect.h) / ((*tm).tile_h as f32)) as i32);
+
+        let c_start: i32 = min_c / 16;
+        let c_end: i32 = max_c / 16;
+        let r_start: i32 = min_r / 16;
+        let r_end: i32 = max_r / 16;
+        let cl_stride: i64 = ((*tm).chunk_cols as i64) * ((*tm).chunk_rows as i64);
+
+        mut submitted: i32 = 0;
+        mut cy: i32 = r_start;
+        while (cy <= r_end) {
+            mut cx: i32 = c_start;
+            while (cx <= c_end) {
+                let cidx: i64 = ((layer as i64) * cl_stride) + ((cy as i64) * ((*tm).chunk_cols as i64)) + (cx as i64);
+                let cp: *SpTileChunk = (((*tm).chunks as i64) + (cidx * (sizeof(SpTileChunk) as i64))) as *SpTileChunk;
+                (*cp).dirty = false;
+                if ((*cp).non_empty > 0) {
+                    let tc0: i32 = sp_max_i32(min_c, cx * 16);
+                    let tc1: i32 = sp_min_i32(max_c, (cx * 16) + 15);
+                    let tr0: i32 = sp_max_i32(min_r, cy * 16);
+                    let tr1: i32 = sp_min_i32(max_r, (cy * 16) + 15);
+                    mut tr: i32 = tr0;
+                    while (tr <= tr1) {
+                        mut tc: i32 = tc0;
+                        while (tc <= tc1) {
+                            let tid: i32 = sp_tilemap_get(tm, layer, tc, tr);
+                            if (tid > 0) {
+                                let r_tid: i32 = sp_tilemap_resolve_tile(tm, tid);
+                                let sx: i32 = ((r_tid - 1) % (*tm).tileset_cols) * (*tm).tile_w;
+                                let sy: i32 = ((r_tid - 1) / (*tm).tileset_cols) * (*tm).tile_h;
+                                mut cmd: SpSprite = sp_sprite_make(0, 0, 0, 0, 0, (tc * (*tm).tile_w) as f32, (tr * (*tm).tile_h) as f32, (*tm).tile_w as f32, (*tm).tile_h as f32);
+                                cmd.layer = layer;
+                                cmd.sort_order = tr;
+                                if ((*tm).texture_id > 0) {
+                                    cmd.texture_id = (*tm).texture_id;
+                                    cmd.src_x = sx; cmd.src_y = sy; cmd.src_w = (*tm).tile_w; cmd.src_h = (*tm).tile_h;
+                                }
+                                sp_batch_submit(*batch, cmd);
+                                submitted = submitted + 1;
+                            }
+                            tc = tc + 1;
+                        }
+                        tr = tr + 1;
+                    }
+                }
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+        return submitted;
+    }
+}

@@ -1,0 +1,132 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Profiler & Zone Timers (v0.7.0)
+// Scoped QPC microsecond zone timers, rolling 64-frame history, and
+// draw-call / entity / memory / job telemetry counters.
+// ============================================================================
+
+import "runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+
+struct SpProfZone {
+    used: i32,
+    start_ticks: i64,
+    last_us: f32,
+    total_us: f32,
+    calls: i32,
+}
+
+struct SpProfiler {
+    freq: i64,
+    frame_start_ticks: i64,
+    history: *f32, // 64 floats (frame ms)
+    hist_head: i32,
+    hist_count: i32,
+    zones: *SpProfZone, // 16 zones
+    draw_calls: i32,
+    entity_count: i32,
+    job_count: i32,
+    heap_bytes: i64,
+}
+
+fn sp_prof_create(): *SpProfiler {
+    unsafe {
+        let p: *SpProfiler = sph_alloc(sizeof(SpProfiler) as i64) as *SpProfiler;
+        memset(p as *void, 0, sizeof(SpProfiler) as i64);
+        mut freq: i64 = 1000000 as i64;
+        QueryPerformanceFrequency(&freq);
+        if (freq <= (0 as i64)) { freq = 1000000 as i64; }
+        (*p).freq = freq;
+        (*p).history = sph_alloc((64 * 4) as i64) as *f32;
+        memset((*p).history as *void, 0, (64 * 4) as i64);
+        (*p).zones = sph_alloc((16 as i64) * (sizeof(SpProfZone) as i64)) as *SpProfZone;
+        memset((*p).zones as *void, 0, (16 as i64) * (sizeof(SpProfZone) as i64));
+        return p;
+    }
+}
+
+fn sp_prof_destroy(p: *SpProfiler): void {
+    unsafe {
+        if ((p as i64) == (0 as i64)) { return; }
+        if (((*p).history as i64) != (0 as i64)) { sph_free((*p).history as *void); }
+        if (((*p).zones as i64) != (0 as i64)) { sph_free((*p).zones as *void); }
+        sph_free(p as *void);
+    }
+}
+
+fn sp_prof_now_ticks(): i64 {
+    unsafe {
+        mut t: i64 = 0 as i64;
+        QueryPerformanceCounter(&t);
+        return t;
+    }
+}
+
+fn sp_prof_begin_frame(p: *SpProfiler): void {
+    unsafe {
+        if ((p as i64) == (0 as i64)) { return; }
+        (*p).frame_start_ticks = sp_prof_now_ticks();
+    }
+}
+
+fn sp_prof_end_frame(p: *SpProfiler): f32 {
+    unsafe {
+        if ((p as i64) == (0 as i64)) { return 0.0 as f32; }
+        let dt_ticks: i64 = sp_prof_now_ticks() - (*p).frame_start_ticks;
+        let ms: f32 = ((dt_ticks as f64) * (1000.0 as f64) / ((*p).freq as f64)) as f32;
+        let slot: i32 = (*p).hist_head;
+        let hp: *f32 = (((*p).history as i64) + ((slot as i64) * (4 as i64))) as *f32;
+        *hp = ms;
+        (*p).hist_head = (slot + 1) % 64;
+        if ((*p).hist_count < 64) { (*p).hist_count = (*p).hist_count + 1; }
+        (*p).heap_bytes = sph_current_bytes();
+        return ms;
+    }
+}
+
+fn sp_prof_begin_zone(p: *SpProfiler, zone_id: i32): void {
+    unsafe {
+        if ((p as i64) == (0 as i64) || zone_id < 0 || zone_id >= 16) { return; }
+        let zp: *SpProfZone = (((*p).zones as i64) + ((zone_id as i64) * (sizeof(SpProfZone) as i64))) as *SpProfZone;
+        (*zp).used = 1;
+        (*zp).start_ticks = sp_prof_now_ticks();
+    }
+}
+
+fn sp_prof_end_zone(p: *SpProfiler, zone_id: i32): f32 {
+    unsafe {
+        if ((p as i64) == (0 as i64) || zone_id < 0 || zone_id >= 16) { return 0.0 as f32; }
+        let zp: *SpProfZone = (((*p).zones as i64) + ((zone_id as i64) * (sizeof(SpProfZone) as i64))) as *SpProfZone;
+        let dt_ticks: i64 = sp_prof_now_ticks() - (*zp).start_ticks;
+        let us: f32 = ((dt_ticks as f64) * (1000000.0 as f64) / ((*p).freq as f64)) as f32;
+        (*zp).last_us = us;
+        (*zp).total_us = (*zp).total_us + us;
+        (*zp).calls = (*zp).calls + 1;
+        return us;
+    }
+}
+
+fn sp_prof_avg_frame_ms(p: *SpProfiler): f32 {
+    unsafe {
+        if ((p as i64) == (0 as i64) || (*p).hist_count <= 0) { return 0.0 as f32; }
+        mut sum: f32 = 0.0 as f32;
+        mut i: i32 = 0;
+        while (i < (*p).hist_count) {
+            let hp: *f32 = (((*p).history as i64) + ((i as i64) * (4 as i64))) as *f32;
+            sum = sum + (*hp);
+            i = i + 1;
+        }
+        return sum / ((*p).hist_count as f32);
+    }
+}
+
+fn sp_prof_set_counters(p: *SpProfiler, draw_calls: i32, entities: i32, jobs: i32): void {
+    unsafe {
+        if ((p as i64) == (0 as i64)) { return; }
+        (*p).draw_calls = draw_calls;
+        (*p).entity_count = entities;
+        (*p).job_count = jobs;
+    }
+}
+

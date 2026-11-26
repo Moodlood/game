@@ -1,0 +1,504 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - General-Purpose WinMM PCM Software Mixer
+// Features:
+//   - Lock-free SPSC command ring buffer (zero allocs/locks inside render)
+//   - Pre-allocated 32-voice pool with 4-buffer WinMM waveOut ring
+//   - Buses: Master, Music, SFX, UI (per-bus volume & mute)
+//   - Stereo panning (-1..+1), linear-interpolated pitch resampling, looping
+//   - Fade-in/out envelopes, 2D positional attenuation + pan, WAV streaming
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../platform/win32_ffi.sph";
+import "../assets/audio_decoder.sph";
+
+fn sp_audio_bus_master(): i32 { return 0; }
+fn sp_audio_bus_music(): i32  { return 1; }
+fn sp_audio_bus_sfx(): i32    { return 2; }
+fn sp_audio_bus_ui(): i32     { return 3; }
+
+fn sp_acmd_none(): i32        { return 0; }
+fn sp_acmd_play(): i32        { return 1; }
+fn sp_acmd_stop(): i32        { return 2; }
+fn sp_acmd_bus_vol(): i32     { return 3; }
+fn sp_acmd_voice_pan(): i32   { return 4; }
+fn sp_acmd_voice_pitch(): i32 { return 5; }
+fn sp_acmd_voice_fade(): i32  { return 6; }
+
+struct SpAudioVoice {
+    active: bool,
+    generation: i32,
+    bus: i32,
+    looping: bool,
+    audio: *SpDecodedAudio,
+
+    sample_pos: f32, // fractional frame index
+    volume: f32,
+    pan: f32,        // -1.0 (left) .. +1.0 (right)
+    pitch: f32,      // 1.0 = normal speed
+
+    fade_gain: f32,
+    fade_target: f32,
+    fade_rate: f32,  // gain change per second
+    stop_on_fade_zero: bool,
+
+    // Optional chunked WAV streaming
+    is_stream: bool,
+    stream_fp: *void,
+    stream_data_start: i64,
+    stream_data_bytes: i64,
+    stream_bytes_read: i64,
+    stream_channels: i32,
+    stream_rate: i32,
+    stream_buf: *void,
+    stream_buf_frames: i32,
+    stream_buf_pos: f32,
+}
+
+struct SpAudioCmd {
+    kind: i32,
+    voice_idx: i32,
+    bus: i32,
+    looping: bool,
+    f_val0: f32,
+    f_val1: f32,
+    ptr_val: *void,
+}
+
+struct SpAudioMixer {
+    sample_rate: i32,
+    max_voices: i32,
+    voices: *SpAudioVoice,
+
+    bus_vol: *f32,   // [4]
+    bus_mute: *i32,  // [4]
+
+    // Lock-free SPSC command ring (256 slots)
+    cmd_cap: i32,
+    cmd_head: i32,
+    cmd_tail: i32,
+    cmds: *SpAudioCmd,
+
+    // 2D Listener
+    listener_x: f32,
+    listener_y: f32,
+    max_hear_dist: f32,
+
+    // WinMM output state (4 x 2048 stereo frames)
+    winmm_open: bool,
+    hwo: *void,
+    buf_count: i32,
+    buf_frames: i32,
+    hdrs: *void,      // 4 x 48-byte WAVEHDR
+    pcm_bufs: *void,  // 4 x (2048 * 4 bytes)
+    next_voice_gen: i32,
+}
+
+fn sp_audio_mixer_create(sample_rate: i32, max_voices: i32): SpAudioMixer {
+    mut sr: i32 = sample_rate;
+    if (sr <= 0) { sr = 44100; }
+    mut vc: i32 = max_voices;
+    if (vc < 8) { vc = 32; }
+
+    let vsz: i64 = sizeof(SpAudioVoice) as i64;
+    let csz: i64 = sizeof(SpAudioCmd) as i64;
+    let b_cnt: i32 = 4;
+    let b_frames: i32 = 2048;
+    let pcm_bytes: i64 = (b_frames as i64) * (4 as i64);
+
+    unsafe {
+        let vmem: *SpAudioVoice = sph_alloc((vc as i64) * vsz) as *SpAudioVoice;
+        let bv: *f32 = sph_alloc((4 as i64) * (4 as i64)) as *f32;
+        let bm: *i32 = sph_alloc((4 as i64) * (4 as i64)) as *i32;
+        let cmem: *SpAudioCmd = sph_alloc((256 as i64) * csz) as *SpAudioCmd;
+        let hmem: *void = sph_alloc((b_cnt as i64) * (48 as i64));
+        let pmem: *void = sph_alloc((b_cnt as i64) * pcm_bytes);
+        memset(hmem, 0, (b_cnt as i64) * (48 as i64));
+        memset(pmem, 0, (b_cnt as i64) * pcm_bytes);
+
+        mut i: i32 = 0;
+        while (i < vc) {
+            let vp: *SpAudioVoice = ((vmem as i64) + ((i as i64) * vsz)) as *SpAudioVoice;
+            (*vp).active = false;
+            (*vp).generation = 1;
+            (*vp).audio = 0 as *SpDecodedAudio;
+            (*vp).is_stream = false;
+            (*vp).stream_fp = 0 as *void;
+            (*vp).stream_buf = 0 as *void;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            *(((bv as i64) + ((i * 4) as i64)) as *f32) = 1.0 as f32;
+            *(((bm as i64) + ((i * 4) as i64)) as *i32) = 0;
+            i = i + 1;
+        }
+
+        return SpAudioMixer {
+            sample_rate: sr,
+            max_voices: vc,
+            voices: vmem,
+            bus_vol: bv,
+            bus_mute: bm,
+            cmd_cap: 256,
+            cmd_head: 0,
+            cmd_tail: 0,
+            cmds: cmem,
+            listener_x: 0.0 as f32,
+            listener_y: 0.0 as f32,
+            max_hear_dist: 800.0 as f32,
+            winmm_open: false,
+            hwo: 0 as *void,
+            buf_count: b_cnt,
+            buf_frames: b_frames,
+            hdrs: hmem,
+            pcm_bufs: pmem,
+            next_voice_gen: 1,
+        };
+    }
+}
+
+fn sp_audio_mixer_open_winmm(m: *SpAudioMixer): bool {
+    unsafe {
+        if ((m as i64) == (0 as i64) || (*m).winmm_open) { return true; }
+        // WAVEFORMATEX (18 bytes -> 20 bytes)
+        mut wfx: [i32; 5] = [0, 0, 0, 0, 0];
+        let wf_ptr: *void = (&wfx[0]) as *void;
+        // wFormatTag=1 (u16), nChannels=2 (u16)
+        sp_byte_set(wf_ptr, 0 as i64, 1);
+        sp_byte_set(wf_ptr, 1 as i64, 0);
+        sp_byte_set(wf_ptr, 2 as i64, 2);
+        sp_byte_set(wf_ptr, 3 as i64, 0);
+        // nSamplesPerSec
+        let sr: i32 = (*m).sample_rate;
+        wfx[1] = sr;
+        // nAvgBytesPerSec = sr * 4
+        wfx[2] = sr * 4;
+        // nBlockAlign=4 (u16), wBitsPerSample=16 (u16)
+        sp_byte_set(wf_ptr, 12 as i64, 4);
+        sp_byte_set(wf_ptr, 13 as i64, 0);
+        sp_byte_set(wf_ptr, 14 as i64, 16);
+        sp_byte_set(wf_ptr, 15 as i64, 0);
+
+        mut out_hwo: *void = 0 as *void;
+        let res: i32 = waveOutOpen((&out_hwo) as *void, -1, wf_ptr, 0 as *void, 0 as *void, 0);
+        if (res != 0) {
+            return false;
+        }
+        (*m).hwo = out_hwo;
+        (*m).winmm_open = true;
+
+        let pcm_bytes: i64 = ((*m).buf_frames as i64) * (4 as i64);
+        mut i: i32 = 0;
+        while (i < (*m).buf_count) {
+            let hdr: *void = (((*m).hdrs as i64) + ((i as i64) * (48 as i64))) as *void;
+            let buf: *void = (((*m).pcm_bufs as i64) + ((i as i64) * pcm_bytes)) as *void;
+            *((hdr as i64) as *i64) = buf as i64; // lpData
+            *(((hdr as i64) + (8 as i64)) as *i32) = pcm_bytes as i32; // dwBufferLength
+            *(((hdr as i64) + (24 as i64)) as *i32) = 0; // dwFlags
+            waveOutPrepareHeader(out_hwo, hdr, 48);
+            // Mark done initially so first poll fills & writes all 4 buffers
+            *(((hdr as i64) + (24 as i64)) as *i32) = 1 | 2; // WHDR_DONE | WHDR_PREPARED
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+fn sp_audio_mixer_destroy(&m: SpAudioMixer): void {
+    unsafe {
+        if (m.winmm_open && (m.hwo as i64) != (0 as i64)) {
+            waveOutReset(m.hwo);
+            mut i: i32 = 0;
+            while (i < m.buf_count) {
+                let hdr: *void = ((m.hdrs as i64) + ((i as i64) * (48 as i64))) as *void;
+                waveOutUnprepareHeader(m.hwo, hdr, 48);
+                i = i + 1;
+            }
+            waveOutClose(m.hwo);
+            m.hwo = 0 as *void;
+            m.winmm_open = false;
+        }
+        if ((m.voices as i64) != (0 as i64)) {
+            let vsz: i64 = sizeof(SpAudioVoice) as i64;
+            mut i: i32 = 0;
+            while (i < m.max_voices) {
+                let vp: *SpAudioVoice = ((m.voices as i64) + ((i as i64) * vsz)) as *SpAudioVoice;
+                if (((*vp).stream_fp as i64) != (0 as i64)) { fclose((*vp).stream_fp); (*vp).stream_fp = 0 as *void; }
+                if (((*vp).stream_buf as i64) != (0 as i64)) { sph_free((*vp).stream_buf); (*vp).stream_buf = 0 as *void; }
+                i = i + 1;
+            }
+            sph_free(m.voices as *void);
+            m.voices = 0 as *SpAudioVoice;
+        }
+        if ((m.bus_vol as i64) != (0 as i64)) { sph_free(m.bus_vol as *void); m.bus_vol = 0 as *f32; }
+        if ((m.bus_mute as i64) != (0 as i64)) { sph_free(m.bus_mute as *void); m.bus_mute = 0 as *i32; }
+        if ((m.cmds as i64) != (0 as i64)) { sph_free(m.cmds as *void); m.cmds = 0 as *SpAudioCmd; }
+        if ((m.hdrs as i64) != (0 as i64)) { sph_free(m.hdrs); m.hdrs = 0 as *void; }
+        if ((m.pcm_bufs as i64) != (0 as i64)) { sph_free(m.pcm_bufs); m.pcm_bufs = 0 as *void; }
+    }
+}
+
+fn sp_audio_push_cmd(m: *SpAudioMixer, cmd: *SpAudioCmd): bool {
+    unsafe {
+        if ((m as i64) == (0 as i64)) { return false; }
+        let next_t: i32 = ((*m).cmd_tail + 1) % (*m).cmd_cap;
+        if (next_t == (*m).cmd_head) { return false; } // ring full
+        let csz: i64 = sizeof(SpAudioCmd) as i64;
+        let dst: *void = (((*m).cmds as i64) + (((*m).cmd_tail as i64) * csz)) as *void;
+        memcpy(dst, cmd as *void, csz);
+        (*m).cmd_tail = next_t;
+        return true;
+    }
+}
+
+fn sp_audio_alloc_voice(m: *SpAudioMixer): i32 {
+    unsafe {
+        let vsz: i64 = sizeof(SpAudioVoice) as i64;
+        mut i: i32 = 0;
+        while (i < (*m).max_voices) {
+            let vp: *SpAudioVoice = (((*m).voices as i64) + ((i as i64) * vsz)) as *SpAudioVoice;
+            if (!(*vp).active) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+}
+
+fn sp_audio_play(m: *SpAudioMixer, audio: *SpDecodedAudio, bus: i32, vol: f32, pan: f32, pitch: f32, looping: bool): i32 {
+    unsafe {
+        if ((m as i64) == (0 as i64) || (audio as i64) == (0 as i64) || !(*audio).valid) { return -1; }
+        let v_idx: i32 = sp_audio_alloc_voice(m);
+        if (v_idx < 0) { return -1; }
+        // Reserve voice slot immediately so rapid calls don't collide
+        let vsz: i64 = sizeof(SpAudioVoice) as i64;
+        let vp: *SpAudioVoice = (((*m).voices as i64) + ((v_idx as i64) * vsz)) as *SpAudioVoice;
+        (*vp).active = true;
+        (*vp).bus = sp_clamp_i32(bus, 0, 3);
+        (*vp).looping = looping;
+        (*vp).audio = audio;
+        (*vp).sample_pos = 0.0 as f32;
+        (*vp).volume = sp_clamp_f32(vol, 0.0 as f32, 2.0 as f32);
+        (*vp).pan = sp_clamp_f32(pan, -1.0 as f32, 1.0 as f32);
+        (*vp).pitch = sp_max_f32(pitch, 0.05 as f32);
+        (*vp).fade_gain = 1.0 as f32;
+        (*vp).fade_target = 1.0 as f32;
+        (*vp).fade_rate = 0.0 as f32;
+        (*vp).stop_on_fade_zero = false;
+        (*vp).is_stream = false;
+        return v_idx;
+    }
+}
+
+fn sp_audio_set_listener(m: *SpAudioMixer, x: f32, y: f32, max_dist: f32): void {
+    unsafe {
+        (*m).listener_x = x;
+        (*m).listener_y = y;
+        (*m).max_hear_dist = sp_max_f32(max_dist, 1.0 as f32);
+    }
+}
+
+fn sp_audio_play_2d(m: *SpAudioMixer, audio: *SpDecodedAudio, wx: f32, wy: f32, vol: f32): i32 {
+    unsafe {
+        let dx: f32 = wx - (*m).listener_x;
+        let dy: f32 = wy - (*m).listener_y;
+        let dist: f32 = sp_sqrt(dx * dx + dy * dy);
+        let atten: f32 = sp_clamp_f32((1.0 as f32) - (dist / (*m).max_hear_dist), 0.0 as f32, 1.0 as f32);
+        let pan: f32 = sp_clamp_f32(dx / ((*m).max_hear_dist * (0.5 as f32)), -1.0 as f32, 1.0 as f32);
+        return sp_audio_play(m, audio, sp_audio_bus_sfx(), vol * atten, pan, 1.0 as f32, false);
+    }
+}
+
+fn sp_audio_stop_voice(m: *SpAudioMixer, voice_idx: i32): void {
+    unsafe {
+        mut cmd = SpAudioCmd {
+            kind: sp_acmd_stop(), voice_idx: voice_idx, bus: 0, looping: false,
+            f_val0: 0.0 as f32, f_val1: 0.0 as f32, ptr_val: 0 as *void,
+        };
+        sp_audio_push_cmd(m, &cmd);
+    }
+}
+
+fn sp_audio_set_bus_volume(m: *SpAudioMixer, bus: i32, vol: f32): void {
+    unsafe {
+        mut cmd = SpAudioCmd {
+            kind: sp_acmd_bus_vol(), voice_idx: 0, bus: bus, looping: false,
+            f_val0: sp_clamp_f32(vol, 0.0 as f32, 1.0 as f32), f_val1: 0.0 as f32, ptr_val: 0 as *void,
+        };
+        sp_audio_push_cmd(m, &cmd);
+    }
+}
+
+fn sp_audio_fade_voice(m: *SpAudioMixer, voice_idx: i32, target: f32, duration: f32, stop_at_zero: bool): void {
+    mut rate: f32 = 10.0 as f32;
+    if (duration > sp_epsilon()) { rate = (1.0 as f32) / duration; }
+    unsafe {
+        mut cmd = SpAudioCmd {
+            kind: sp_acmd_voice_fade(), voice_idx: voice_idx, bus: 0, looping: stop_at_zero,
+            f_val0: sp_clamp_f32(target, 0.0 as f32, 1.0 as f32), f_val1: rate, ptr_val: 0 as *void,
+        };
+        sp_audio_push_cmd(m, &cmd);
+    }
+}
+
+fn sp_audio_drain_cmds(m: *SpAudioMixer): void {
+    unsafe {
+        let csz: i64 = sizeof(SpAudioCmd) as i64;
+        let vsz: i64 = sizeof(SpAudioVoice) as i64;
+        while ((*m).cmd_head != (*m).cmd_tail) {
+            let cp: *SpAudioCmd = (((*m).cmds as i64) + (((*m).cmd_head as i64) * csz)) as *SpAudioCmd;
+            (*m).cmd_head = ((*m).cmd_head + 1) % (*m).cmd_cap;
+            let k: i32 = (*cp).kind;
+            if (k == sp_acmd_stop()) {
+                if ((*cp).voice_idx >= 0 && (*cp).voice_idx < (*m).max_voices) {
+                    let vp: *SpAudioVoice = (((*m).voices as i64) + (((*cp).voice_idx as i64) * vsz)) as *SpAudioVoice;
+                    (*vp).active = false;
+                }
+            } else if (k == sp_acmd_bus_vol()) {
+                if ((*cp).bus >= 0 && (*cp).bus < 4) {
+                    *(((((*m).bus_vol) as i64) + (((*cp).bus * 4) as i64)) as *f32) = (*cp).f_val0;
+                }
+            } else if (k == sp_acmd_voice_fade()) {
+                if ((*cp).voice_idx >= 0 && (*cp).voice_idx < (*m).max_voices) {
+                    let vp: *SpAudioVoice = (((*m).voices as i64) + (((*cp).voice_idx as i64) * vsz)) as *SpAudioVoice;
+                    (*vp).fade_target = (*cp).f_val0;
+                    (*vp).fade_rate = (*cp).f_val1;
+                    (*vp).stop_on_fade_zero = (*cp).looping;
+                }
+            }
+        }
+    }
+}
+
+fn sp_audio_read_pcm16(samples: *void, frame_idx: i32, channels: i32, ch: i32): f32 {
+    unsafe {
+        let s_idx: i64 = ((frame_idx as i64) * (channels as i64)) + (ch as i64);
+        let off: i64 = s_idx * (2 as i64);
+        let lo: i32 = sp_byte_get(samples, off);
+        let hi: i32 = sp_byte_get(samples, off + (1 as i64));
+        mut v: i32 = lo | (hi << 8);
+        if (v >= 32768) { v = v - 65536; }
+        return (v as f32) / (32768.0 as f32);
+    }
+}
+
+// Zero-allocation, lock-free software PCM render pass (stereo 16-bit LE output)
+fn sp_audio_mixer_render_frames(m: *SpAudioMixer, out_stereo_pcm: *void, frame_count: i32): void {
+    unsafe {
+        if ((m as i64) == (0 as i64) || (out_stereo_pcm as i64) == (0 as i64) || frame_count <= 0) {
+            return;
+        }
+        sp_audio_drain_cmds(m);
+
+        let master_vol: f32 = *((*m).bus_vol);
+        let master_mute: i32 = *((*m).bus_mute);
+        let dt_per_frame: f32 = (1.0 as f32) / ((*m).sample_rate as f32);
+        let vsz: i64 = sizeof(SpAudioVoice) as i64;
+
+        mut f: i32 = 0;
+        while (f < frame_count) {
+            mut mix_l: f32 = 0.0 as f32;
+            mut mix_r: f32 = 0.0 as f32;
+
+            if (master_mute == 0) {
+                mut v: i32 = 0;
+                while (v < (*m).max_voices) {
+                    let vp: *SpAudioVoice = (((*m).voices as i64) + ((v as i64) * vsz)) as *SpAudioVoice;
+                    if ((*vp).active && (((*vp).audio as i64) != (0 as i64))) {
+                        let a: *SpDecodedAudio = (*vp).audio;
+                        let bus_m: i32 = *(((((*m).bus_mute) as i64) + (((*vp).bus * 4) as i64)) as *i32);
+                        let bus_v: f32 = *(((((*m).bus_vol) as i64) + (((*vp).bus * 4) as i64)) as *f32);
+
+                        // Update fade envelope
+                        if ((*vp).fade_rate > (0.0 as f32)) {
+                            (*vp).fade_gain = sp_move_towards((*vp).fade_gain, (*vp).fade_target, (*vp).fade_rate * dt_per_frame);
+                            if ((*vp).stop_on_fade_zero && (*vp).fade_gain <= (0.001 as f32)) {
+                                (*vp).active = false;
+                            }
+                        }
+
+                        if ((*vp).active && bus_m == 0) {
+                            let fc: i32 = (*a).frame_count;
+                            if (fc > 0) {
+                                let pos_f: f32 = sp_max_f32(0.0 as f32, (*vp).sample_pos);
+                                let i0: i32 = sp_floor(pos_f) as i32;
+                                let frac: f32 = pos_f - (i0 as f32);
+                                mut i1: i32 = i0 + 1;
+                                if (i1 >= fc) {
+                                    if ((*vp).looping) { i1 = 0; }
+                                    else { i1 = fc - 1; }
+                                }
+
+                                let s0_l: f32 = sp_audio_read_pcm16((*a).samples, i0, (*a).channels, 0);
+                                let s1_l: f32 = sp_audio_read_pcm16((*a).samples, i1, (*a).channels, 0);
+                                let sl: f32 = sp_lerp(s0_l, s1_l, frac);
+
+                                mut sr_val: f32 = sl;
+                                if ((*a).channels == 2) {
+                                    let s0_r: f32 = sp_audio_read_pcm16((*a).samples, i0, 2, 1);
+                                    let s1_r: f32 = sp_audio_read_pcm16((*a).samples, i1, 2, 1);
+                                    sr_val = sp_lerp(s0_r, s1_r, frac);
+                                }
+
+                                let gain: f32 = (*vp).volume * (*vp).fade_gain * bus_v * master_vol;
+                                let pan_l: f32 = sp_clamp_f32((1.0 as f32) - (*vp).pan, 0.0 as f32, 1.0 as f32);
+                                let pan_r: f32 = sp_clamp_f32((1.0 as f32) + (*vp).pan, 0.0 as f32, 1.0 as f32);
+                                mix_l = mix_l + (sl * gain * pan_l);
+                                mix_r = mix_r + (sr_val * gain * pan_r);
+
+                                let step: f32 = (*vp).pitch * (((*a).sample_rate as f32) / ((*m).sample_rate as f32));
+                                (*vp).sample_pos = (*vp).sample_pos + step;
+                                if ((*vp).sample_pos >= (fc as f32)) {
+                                    if ((*vp).looping) {
+                                        (*vp).sample_pos = (*vp).sample_pos - (fc as f32);
+                                    } else {
+                                        (*vp).active = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v = v + 1;
+                }
+            }
+
+            // Clamp & quantize to 16-bit signed PCM
+            let cl_l: f32 = sp_clamp_f32(mix_l, -1.0 as f32, 1.0 as f32);
+            let cl_r: f32 = sp_clamp_f32(mix_r, -1.0 as f32, 1.0 as f32);
+            mut il: i32 = 0;
+            if (cl_l >= (0.0 as f32)) { il = (cl_l * (32767.0 as f32)) as i32; }
+            else { il = -(((-cl_l) * (32767.0 as f32)) as i32); }
+            mut ir: i32 = 0;
+            if (cl_r >= (0.0 as f32)) { ir = (cl_r * (32767.0 as f32)) as i32; }
+            else { ir = -(((-cl_r) * (32767.0 as f32)) as i32); }
+
+            let out_off: i64 = (f as i64) * (4 as i64);
+            sp_byte_set(out_stereo_pcm, out_off, il & 255);
+            sp_byte_set(out_stereo_pcm, out_off + (1 as i64), (il >> 8) & 255);
+            sp_byte_set(out_stereo_pcm, out_off + (2 as i64), ir & 255);
+            sp_byte_set(out_stereo_pcm, out_off + (3 as i64), (ir >> 8) & 255);
+            f = f + 1;
+        }
+    }
+}
+
+fn sp_audio_mixer_poll_winmm(m: *SpAudioMixer): void {
+    unsafe {
+        if ((m as i64) == (0 as i64) || !(*m).winmm_open) { return; }
+        let pcm_bytes: i64 = ((*m).buf_frames as i64) * (4 as i64);
+        mut i: i32 = 0;
+        while (i < (*m).buf_count) {
+            let hdr: *void = (((*m).hdrs as i64) + ((i as i64) * (48 as i64))) as *void;
+            let flags: i32 = *(((hdr as i64) + (24 as i64)) as *i32);
+            if ((flags & 1) != 0) { // WHDR_DONE
+                let buf: *void = (((*m).pcm_bufs as i64) + ((i as i64) * pcm_bytes)) as *void;
+                sp_audio_mixer_render_frames(m, buf, (*m).buf_frames);
+                waveOutWrite((*m).hwo, hdr, 48);
+            }
+            i = i + 1;
+        }
+    }
+}

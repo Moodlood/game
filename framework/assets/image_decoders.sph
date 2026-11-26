@@ -1,0 +1,856 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Pure-SPH Image Decoders (BMP, TGA, PNG)
+// Decodes 24/32-bit BMP, uncompressed/RLE TGA, and 8-bit PNG (with pure-SPH
+// zlib/DEFLATE inflate + scanline unfiltering) into ARGB32 (0xAARRGGBB).
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/color.sph";
+import "binary.sph";
+
+struct SpDecodedImage {
+    valid: bool,
+    width: i32,
+    height: i32,
+    pixels: *i32,
+    byte_size: i64,
+}
+
+fn sp_decoded_image_empty(): SpDecodedImage {
+    unsafe {
+        return SpDecodedImage {
+            valid: false,
+            width: 0,
+            height: 0,
+            pixels: 0 as *i32,
+            byte_size: 0 as i64,
+        };
+    }
+}
+
+fn sp_decoded_image_free(&img: SpDecodedImage): void {
+    unsafe {
+        if ((img.pixels as i64) != (0 as i64)) {
+            sph_free(img.pixels as *void);
+            img.pixels = 0 as *i32;
+        }
+    }
+    img.valid = false;
+    img.width = 0;
+    img.height = 0;
+    img.byte_size = 0 as i64;
+}
+
+fn sp_pack_argb(a: i32, r: i32, g: i32, b: i32): i32 {
+    return ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+}
+
+// ----------------------------------------------------------------------------
+// BMP Decoder (24-bit BGR and 32-bit BGRA, BI_RGB = 0) & BMP Writer
+// ----------------------------------------------------------------------------
+
+fn sp_decode_bmp(buf: *SpByteBuf): SpDecodedImage {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len < (54 as i64)) {
+            return sp_decoded_image_empty();
+        }
+        let d: *void = (*buf).data;
+        if (sp_byte_get(d, 0 as i64) != 66 || sp_byte_get(d, 1 as i64) != 77) { // "BM"
+            return sp_decoded_image_empty();
+        }
+        mut r: SpByteReader = sp_byte_reader_make(buf);
+        r.pos = 10 as i64;
+        let pixel_off: i64 = sp_br_i32_le(&r) as i64;
+        let dib_sz: i32 = sp_br_i32_le(&r);
+        if (dib_sz < 40) { return sp_decoded_image_empty(); }
+        let w: i32 = sp_br_i32_le(&r);
+        let raw_h: i32 = sp_br_i32_le(&r);
+        let planes: i32 = sp_br_u16_le(&r);
+        let bpp: i32 = sp_br_u16_le(&r);
+        let comp: i32 = sp_br_i32_le(&r);
+        if (planes != 1 || comp != 0 || w <= 0 || raw_h == 0) {
+            return sp_decoded_image_empty();
+        }
+        if (bpp != 24 && bpp != 32) {
+            return sp_decoded_image_empty();
+        }
+
+        mut top_down: bool = false;
+        mut h: i32 = raw_h;
+        if (raw_h < 0) {
+            top_down = true;
+            h = -raw_h;
+        }
+        if (w > 16384 || h > 16384) { return sp_decoded_image_empty(); }
+
+        let bytes_pp: i32 = bpp / 8;
+        let row_stride: i64 = (((w * bytes_pp) + 3) & ~3) as i64;
+        if (pixel_off + (row_stride * (h as i64)) > (*buf).len) {
+            return sp_decoded_image_empty();
+        }
+
+        let out_bytes: i64 = ((w as i64) * (h as i64)) * (4 as i64);
+        let out_px: *i32 = sph_alloc(out_bytes) as *i32;
+
+        mut y: i32 = 0;
+        while (y < h) {
+            mut dst_y: i32 = (h - 1) - y;
+            if (top_down) { dst_y = y; }
+            let row_off: i64 = pixel_off + ((y as i64) * row_stride);
+            mut x: i32 = 0;
+            while (x < w) {
+                let px_off: i64 = row_off + ((x * bytes_pp) as i64);
+                let b: i32 = sp_byte_get(d, px_off);
+                let g: i32 = sp_byte_get(d, px_off + (1 as i64));
+                let r_c: i32 = sp_byte_get(d, px_off + (2 as i64));
+                mut a: i32 = 255;
+                if (bpp == 32) { a = sp_byte_get(d, px_off + (3 as i64)); }
+                let idx: i64 = ((dst_y as i64) * (w as i64)) + (x as i64);
+                *(((out_px as i64) + (idx * (4 as i64))) as *i32) = sp_pack_argb(a, r_c, g, b);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+
+        return SpDecodedImage {
+            valid: true,
+            width: w,
+            height: h,
+            pixels: out_px,
+            byte_size: out_bytes,
+        };
+    }
+}
+
+fn sp_encode_bmp_file(path: string, width: i32, height: i32, pixels: *i32): bool {
+    unsafe {
+        if (width <= 0 || height <= 0 || (pixels as i64) == (0 as i64)) {
+            return false;
+        }
+        let img_bytes: i64 = ((width as i64) * (height as i64)) * (4 as i64);
+        let total_sz: i64 = (54 as i64) + img_bytes;
+        mut buf: SpByteBuf = sp_byte_buf_create(total_sz);
+        buf.len = total_sz;
+        let d: *void = buf.data;
+
+        // BMP File Header (14 bytes)
+        sp_byte_set(d, 0 as i64, 66); // 'B'
+        sp_byte_set(d, 1 as i64, 77); // 'M'
+        let fsz: i32 = total_sz as i32;
+        sp_byte_set(d, 2 as i64, fsz & 255);
+        sp_byte_set(d, 3 as i64, (fsz >> 8) & 255);
+        sp_byte_set(d, 4 as i64, (fsz >> 16) & 255);
+        sp_byte_set(d, 5 as i64, (fsz >> 24) & 255);
+        sp_byte_set(d, 10 as i64, 54); // pixel offset
+
+        // BITMAPINFOHEADER (40 bytes)
+        sp_byte_set(d, 14 as i64, 40);
+        sp_byte_set(d, 18 as i64, width & 255);
+        sp_byte_set(d, 19 as i64, (width >> 8) & 255);
+        sp_byte_set(d, 20 as i64, (width >> 16) & 255);
+        sp_byte_set(d, 21 as i64, (width >> 24) & 255);
+        sp_byte_set(d, 22 as i64, height & 255);
+        sp_byte_set(d, 23 as i64, (height >> 8) & 255);
+        sp_byte_set(d, 24 as i64, (height >> 16) & 255);
+        sp_byte_set(d, 25 as i64, (height >> 24) & 255);
+        sp_byte_set(d, 26 as i64, 1);  // planes
+        sp_byte_set(d, 28 as i64, 32); // bpp
+
+        mut y: i32 = 0;
+        while (y < height) {
+            let src_y: i32 = (height - 1) - y;
+            mut x: i32 = 0;
+            while (x < width) {
+                let c: i32 = *(((pixels as i64) + ((((src_y as i64) * (width as i64)) + (x as i64)) * (4 as i64))) as *i32);
+                let out_off: i64 = (54 as i64) + ((((y as i64) * (width as i64)) + (x as i64)) * (4 as i64));
+                sp_byte_set(d, out_off, c & 255);               // B
+                sp_byte_set(d, out_off + (1 as i64), (c >> 8) & 255);  // G
+                sp_byte_set(d, out_off + (2 as i64), (c >> 16) & 255); // R
+                sp_byte_set(d, out_off + (3 as i64), (c >> 24) & 255); // A
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+
+        let ok: bool = sp_byte_buf_write_file(&buf, path);
+        sp_byte_buf_destroy(buf);
+        return ok;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// TGA Decoder (Uncompressed Type 2 & RLE Type 10, 24/32-bit)
+// ----------------------------------------------------------------------------
+
+fn sp_decode_tga(buf: *SpByteBuf): SpDecodedImage {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len < (18 as i64)) {
+            return sp_decoded_image_empty();
+        }
+        mut r: SpByteReader = sp_byte_reader_make(buf);
+        let id_len: i32 = sp_br_u8(&r);
+        let cmap_type: i32 = sp_br_u8(&r);
+        let img_type: i32 = sp_br_u8(&r);
+        sp_br_skip(&r, 9 as i64); // colormap spec + x/y origin
+        let w: i32 = sp_br_u16_le(&r);
+        let h: i32 = sp_br_u16_le(&r);
+        let bpp: i32 = sp_br_u8(&r);
+        let desc: i32 = sp_br_u8(&r);
+
+        if (cmap_type != 0 || (img_type != 2 && img_type != 10)) {
+            return sp_decoded_image_empty();
+        }
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (bpp != 24 && bpp != 32)) {
+            return sp_decoded_image_empty();
+        }
+        sp_br_skip(&r, id_len as i64);
+
+        let top_down: bool = (desc & 32) != 0;
+        let bytes_pp: i32 = bpp / 8;
+        let total_px: i64 = (w as i64) * (h as i64);
+        let out_bytes: i64 = total_px * (4 as i64);
+        let out_px: *i32 = sph_alloc(out_bytes) as *i32;
+
+        mut idx: i64 = 0 as i64;
+        if (img_type == 2) {
+            while (idx < total_px && sp_br_remaining(&r) >= (bytes_pp as i64)) {
+                let b: i32 = sp_br_u8(&r);
+                let g: i32 = sp_br_u8(&r);
+                let r_c: i32 = sp_br_u8(&r);
+                mut a: i32 = 255;
+                if (bpp == 32) { a = sp_br_u8(&r); }
+                let row: i32 = (idx / (w as i64)) as i32;
+                let col: i32 = (idx % (w as i64)) as i32;
+                mut dst_y: i32 = (h - 1) - row;
+                if (top_down) { dst_y = row; }
+                let dst_i: i64 = ((dst_y as i64) * (w as i64)) + (col as i64);
+                *(((out_px as i64) + (dst_i * (4 as i64))) as *i32) = sp_pack_argb(a, r_c, g, b);
+                idx = idx + (1 as i64);
+            }
+        } else {
+            // RLE Type 10
+            while (idx < total_px) {
+                if (sp_br_remaining(&r) <= (0 as i64)) { break; }
+                let hdr: i32 = sp_br_u8(&r);
+                let cnt: i32 = (hdr & 127) + 1;
+                if ((hdr & 128) != 0) {
+                    if (sp_br_remaining(&r) < (bytes_pp as i64)) { break; }
+                    let b: i32 = sp_br_u8(&r);
+                    let g: i32 = sp_br_u8(&r);
+                    let r_c: i32 = sp_br_u8(&r);
+                    mut a: i32 = 255;
+                    if (bpp == 32) { a = sp_br_u8(&r); }
+                    let col_val: i32 = sp_pack_argb(a, r_c, g, b);
+                    mut k: i32 = 0;
+                    while (k < cnt && idx < total_px) {
+                        let row: i32 = (idx / (w as i64)) as i32;
+                        let col: i32 = (idx % (w as i64)) as i32;
+                        mut dst_y: i32 = (h - 1) - row;
+                        if (top_down) { dst_y = row; }
+                        let dst_i: i64 = ((dst_y as i64) * (w as i64)) + (col as i64);
+                        *(((out_px as i64) + (dst_i * (4 as i64))) as *i32) = col_val;
+                        idx = idx + (1 as i64);
+                        k = k + 1;
+                    }
+                } else {
+                    mut k: i32 = 0;
+                    while (k < cnt && idx < total_px && sp_br_remaining(&r) >= (bytes_pp as i64)) {
+                        let b: i32 = sp_br_u8(&r);
+                        let g: i32 = sp_br_u8(&r);
+                        let r_c: i32 = sp_br_u8(&r);
+                        mut a: i32 = 255;
+                        if (bpp == 32) { a = sp_br_u8(&r); }
+                        let row: i32 = (idx / (w as i64)) as i32;
+                        let col: i32 = (idx % (w as i64)) as i32;
+                        mut dst_y: i32 = (h - 1) - row;
+                        if (top_down) { dst_y = row; }
+                        let dst_i: i64 = ((dst_y as i64) * (w as i64)) + (col as i64);
+                        *(((out_px as i64) + (dst_i * (4 as i64))) as *i32) = sp_pack_argb(a, r_c, g, b);
+                        idx = idx + (1 as i64);
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+
+        if (idx != total_px) {
+            sph_free(out_px as *void);
+            return sp_decoded_image_empty();
+        }
+        return SpDecodedImage {
+            valid: true,
+            width: w,
+            height: h,
+            pixels: out_px,
+            byte_size: out_bytes,
+        };
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pure-SPH zlib / DEFLATE Inflater & PNG Decoder
+// ----------------------------------------------------------------------------
+
+struct SpBitReader {
+    data: *void,
+    len: i64,
+    byte_pos: i64,
+    bit_buf: i64,
+    bit_cnt: i32,
+}
+
+fn sp_bit_fill(br: *SpBitReader, need: i32): void {
+    unsafe {
+        while ((*br).bit_cnt < need && (*br).byte_pos < (*br).len) {
+            let b: i64 = sp_byte_get((*br).data, (*br).byte_pos) as i64;
+            (*br).byte_pos = (*br).byte_pos + (1 as i64);
+            (*br).bit_buf = (*br).bit_buf | (b << (*br).bit_cnt);
+            (*br).bit_cnt = (*br).bit_cnt + 8;
+        }
+    }
+}
+
+fn sp_bit_read(br: *SpBitReader, n: i32): i32 {
+    if (n <= 0) { return 0; }
+    sp_bit_fill(br, n);
+    unsafe {
+        let mask: i64 = ((1 as i64) << n) - (1 as i64);
+        let val: i32 = ((*br).bit_buf & mask) as i32;
+        (*br).bit_buf = (*br).bit_buf >> n;
+        (*br).bit_cnt = (*br).bit_cnt - n;
+        if ((*br).bit_cnt < 0) { (*br).bit_cnt = 0; }
+        return val;
+    }
+}
+
+fn sp_bit_align_byte(br: *SpBitReader): void {
+    unsafe {
+        let drop_bits: i32 = (*br).bit_cnt & 7;
+        (*br).bit_buf = (*br).bit_buf >> drop_bits;
+        (*br).bit_cnt = (*br).bit_cnt - drop_bits;
+    }
+}
+
+struct SpHuffTree {
+    counts: *i32,   // [16]
+    symbols: *i32,  // [288]
+    max_syms: i32,
+}
+
+fn sp_huff_create(max_syms: i32): SpHuffTree {
+    unsafe {
+        let c: *i32 = sph_alloc((16 as i64) * (4 as i64)) as *i32;
+        let s: *i32 = sph_alloc((max_syms as i64) * (4 as i64)) as *i32;
+        memset(c as *void, 0, (16 as i64) * (4 as i64));
+        memset(s as *void, 0, (max_syms as i64) * (4 as i64));
+        return SpHuffTree { counts: c, symbols: s, max_syms: max_syms };
+    }
+}
+
+fn sp_huff_destroy(&t: SpHuffTree): void {
+    unsafe {
+        if ((t.counts as i64) != (0 as i64)) { sph_free(t.counts as *void); t.counts = 0 as *i32; }
+        if ((t.symbols as i64) != (0 as i64)) { sph_free(t.symbols as *void); t.symbols = 0 as *i32; }
+    }
+}
+
+fn sp_huff_build(t: *SpHuffTree, lengths: *i32, num_syms: i32): void {
+    unsafe {
+        memset((*t).counts as *void, 0, (16 as i64) * (4 as i64));
+        mut i: i32 = 0;
+        while (i < num_syms) {
+            let len: i32 = *(((lengths as i64) + ((i * 4) as i64)) as *i32);
+            if (len > 0 && len < 16) {
+                let cp: *i32 = (((*t).counts as i64) + ((len * 4) as i64)) as *i32;
+                *cp = (*cp) + 1;
+            }
+            i = i + 1;
+        }
+        mut offs: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        mut sum: i32 = 0;
+        mut l: i32 = 1;
+        while (l < 16) {
+            offs[l] = sum;
+            sum = sum + *(((((*t).counts) as i64) + ((l * 4) as i64)) as *i32);
+            l = l + 1;
+        }
+        i = 0;
+        while (i < num_syms) {
+            let len: i32 = *(((lengths as i64) + ((i * 4) as i64)) as *i32);
+            if (len > 0 && len < 16) {
+                let idx: i32 = offs[len];
+                offs[len] = idx + 1;
+                *(((((*t).symbols) as i64) + ((idx * 4) as i64)) as *i32) = i;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_huff_decode(br: *SpBitReader, t: *SpHuffTree): i32 {
+    unsafe {
+        mut code: i32 = 0;
+        mut first: i32 = 0;
+        mut index: i32 = 0;
+        mut len: i32 = 1;
+        while (len <= 15) {
+            code = code | sp_bit_read(br, 1);
+            let count: i32 = *(((((*t).counts) as i64) + ((len * 4) as i64)) as *i32);
+            if (code - count < first) {
+                let sym_idx: i32 = index + (code - first);
+                return *(((((*t).symbols) as i64) + ((sym_idx * 4) as i64)) as *i32);
+            }
+            index = index + count;
+            first = first + count;
+            first = first << 1;
+            code = code << 1;
+            len = len + 1;
+        }
+        return -1;
+    }
+}
+
+fn sp_deflate_len_base(sym: i32): i32 {
+    let idx: i32 = sym - 257;
+    if (idx == 0) { return 3; }   if (idx == 1) { return 4; }
+    if (idx == 2) { return 5; }   if (idx == 3) { return 6; }
+    if (idx == 4) { return 7; }   if (idx == 5) { return 8; }
+    if (idx == 6) { return 9; }   if (idx == 7) { return 10; }
+    if (idx == 8) { return 11; }  if (idx == 9) { return 13; }
+    if (idx == 10) { return 15; } if (idx == 11) { return 17; }
+    if (idx == 12) { return 19; } if (idx == 13) { return 23; }
+    if (idx == 14) { return 27; } if (idx == 15) { return 31; }
+    if (idx == 16) { return 35; } if (idx == 17) { return 43; }
+    if (idx == 18) { return 51; } if (idx == 19) { return 59; }
+    if (idx == 20) { return 67; } if (idx == 21) { return 83; }
+    if (idx == 22) { return 99; } if (idx == 23) { return 115; }
+    if (idx == 24) { return 131; }if (idx == 25) { return 163; }
+    if (idx == 26) { return 195; }if (idx == 27) { return 227; }
+    return 258;
+}
+
+fn sp_deflate_len_extra(sym: i32): i32 {
+    let idx: i32 = sym - 257;
+    if (idx < 8 || idx == 28) { return 0; }
+    return (idx - 4) / 4;
+}
+
+fn sp_deflate_dist_base(sym: i32): i32 {
+    if (sym == 0) { return 1; }     if (sym == 1) { return 2; }
+    if (sym == 2) { return 3; }     if (sym == 3) { return 4; }
+    if (sym == 4) { return 5; }     if (sym == 5) { return 7; }
+    if (sym == 6) { return 9; }     if (sym == 7) { return 13; }
+    if (sym == 8) { return 17; }    if (sym == 9) { return 25; }
+    if (sym == 10) { return 33; }   if (sym == 11) { return 49; }
+    if (sym == 12) { return 65; }   if (sym == 13) { return 97; }
+    if (sym == 14) { return 129; }  if (sym == 15) { return 193; }
+    if (sym == 16) { return 257; }  if (sym == 17) { return 385; }
+    if (sym == 18) { return 513; }  if (sym == 19) { return 769; }
+    if (sym == 20) { return 1025; } if (sym == 21) { return 1537; }
+    if (sym == 22) { return 2049; } if (sym == 23) { return 3073; }
+    if (sym == 24) { return 4097; } if (sym == 25) { return 6145; }
+    if (sym == 26) { return 8193; } if (sym == 27) { return 12289; }
+    if (sym == 28) { return 16385; }
+    return 24577;
+}
+
+fn sp_deflate_dist_extra(sym: i32): i32 {
+    if (sym < 4) { return 0; }
+    return (sym - 2) / 2;
+}
+
+fn sp_deflate_cl_order(idx: i32): i32 {
+    if (idx == 0) { return 16; } if (idx == 1) { return 17; }
+    if (idx == 2) { return 18; } if (idx == 3) { return 0; }
+    if (idx == 4) { return 8; }  if (idx == 5) { return 7; }
+    if (idx == 6) { return 9; }  if (idx == 7) { return 6; }
+    if (idx == 8) { return 10; } if (idx == 9) { return 5; }
+    if (idx == 10) { return 11; }if (idx == 11) { return 4; }
+    if (idx == 12) { return 12; }if (idx == 13) { return 3; }
+    if (idx == 14) { return 13; }if (idx == 15) { return 2; }
+    if (idx == 16) { return 14; }if (idx == 17) { return 1; }
+    return 15;
+}
+
+fn sp_inflate_zlib(src: *SpByteBuf, expected_out: i64): SpByteBuf {
+    unsafe {
+        if ((src as i64) == (0 as i64) || (*src).len < (6 as i64)) {
+            return sp_byte_buf_empty();
+        }
+        let cmf: i32 = sp_byte_get((*src).data, 0 as i64);
+        let flg: i32 = sp_byte_get((*src).data, 1 as i64);
+        if ((cmf & 15) != 8 || (((cmf * 256) + flg) % 31) != 0 || (flg & 32) != 0) {
+            return sp_byte_buf_empty();
+        }
+
+        mut br = SpBitReader {
+            data: (*src).data,
+            len: (*src).len,
+            byte_pos: 2 as i64,
+            bit_buf: 0 as i64,
+            bit_cnt: 0,
+        };
+        mut out: SpByteBuf = sp_byte_buf_create(expected_out);
+        mut lit_tree: SpHuffTree = sp_huff_create(288);
+        mut dist_tree: SpHuffTree = sp_huff_create(32);
+        mut cl_tree: SpHuffTree = sp_huff_create(19);
+        let lens_buf: *i32 = sph_alloc((320 as i64) * (4 as i64)) as *i32;
+
+        mut ok: bool = true;
+        mut bfinal: i32 = 0;
+        while (bfinal == 0 && ok) {
+            bfinal = sp_bit_read(&br, 1);
+            let btype: i32 = sp_bit_read(&br, 2);
+            if (btype == 0) {
+                sp_bit_align_byte(&br);
+                let len_lo: i32 = sp_bit_read(&br, 16);
+                let nlen: i32 = sp_bit_read(&br, 16);
+                let _unused: i32 = nlen;
+                mut k: i32 = 0;
+                while (k < len_lo) {
+                    sp_byte_buf_append_u8(&out, sp_bit_read(&br, 8));
+                    k = k + 1;
+                }
+            } else if (btype == 1 || btype == 2) {
+                mut hlit: i32 = 288;
+                mut hdist: i32 = 32;
+                if (btype == 1) {
+                    mut i: i32 = 0;
+                    while (i <= 143) { *(((lens_buf as i64) + ((i * 4) as i64)) as *i32) = 8; i = i + 1; }
+                    while (i <= 255) { *(((lens_buf as i64) + ((i * 4) as i64)) as *i32) = 9; i = i + 1; }
+                    while (i <= 279) { *(((lens_buf as i64) + ((i * 4) as i64)) as *i32) = 7; i = i + 1; }
+                    while (i <= 287) { *(((lens_buf as i64) + ((i * 4) as i64)) as *i32) = 8; i = i + 1; }
+                    sp_huff_build(&lit_tree, lens_buf, 288);
+                    i = 0;
+                    while (i < 32) { *(((lens_buf as i64) + ((i * 4) as i64)) as *i32) = 5; i = i + 1; }
+                    sp_huff_build(&dist_tree, lens_buf, 32);
+                } else {
+                    hlit = sp_bit_read(&br, 5) + 257;
+                    hdist = sp_bit_read(&br, 5) + 1;
+                    let hclen: i32 = sp_bit_read(&br, 4) + 4;
+                    memset(lens_buf as *void, 0, (19 as i64) * (4 as i64));
+                    mut i: i32 = 0;
+                    while (i < hclen) {
+                        let cidx: i32 = sp_deflate_cl_order(i);
+                        *(((lens_buf as i64) + ((cidx * 4) as i64)) as *i32) = sp_bit_read(&br, 3);
+                        i = i + 1;
+                    }
+                    sp_huff_build(&cl_tree, lens_buf, 19);
+
+                    memset(lens_buf as *void, 0, (320 as i64) * (4 as i64));
+                    mut n: i32 = 0;
+                    let total_codes: i32 = hlit + hdist;
+                    while (n < total_codes) {
+                        let sym: i32 = sp_huff_decode(&br, &cl_tree);
+                        if (sym < 0) { ok = false; break; }
+                        if (sym < 16) {
+                            *(((lens_buf as i64) + ((n * 4) as i64)) as *i32) = sym;
+                            n = n + 1;
+                        } else {
+                            mut rep: i32 = 0;
+                            mut val: i32 = 0;
+                            if (sym == 16) {
+                                if (n > 0) { val = *(((lens_buf as i64) + (((n - 1) * 4) as i64)) as *i32); }
+                                rep = 3 + sp_bit_read(&br, 2);
+                            } else if (sym == 17) {
+                                rep = 3 + sp_bit_read(&br, 3);
+                            } else {
+                                rep = 11 + sp_bit_read(&br, 7);
+                            }
+                            mut r_k: i32 = 0;
+                            while (r_k < rep && n < total_codes) {
+                                *(((lens_buf as i64) + ((n * 4) as i64)) as *i32) = val;
+                                n = n + 1;
+                                r_k = r_k + 1;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        sp_huff_build(&lit_tree, lens_buf, hlit);
+                        let dist_ptr: *i32 = ((lens_buf as i64) + ((hlit * 4) as i64)) as *i32;
+                        sp_huff_build(&dist_tree, dist_ptr, hdist);
+                    }
+                }
+
+                // Decode compressed symbols
+                while (ok) {
+                    let sym: i32 = sp_huff_decode(&br, &lit_tree);
+                    if (sym < 0) { ok = false; break; }
+                    if (sym < 256) {
+                        sp_byte_buf_append_u8(&out, sym);
+                    } else if (sym == 256) {
+                        break;
+                    } else {
+                        let length: i32 = sp_deflate_len_base(sym) + sp_bit_read(&br, sp_deflate_len_extra(sym));
+                        let dsym: i32 = sp_huff_decode(&br, &dist_tree);
+                        if (dsym < 0) { ok = false; break; }
+                        let dist: i32 = sp_deflate_dist_base(dsym) + sp_bit_read(&br, sp_deflate_dist_extra(dsym));
+                        if ((dist as i64) > out.len || dist <= 0) { ok = false; break; }
+                        mut k: i32 = 0;
+                        while (k < length) {
+                            let b: i32 = sp_byte_get(out.data, out.len - (dist as i64));
+                            sp_byte_buf_append_u8(&out, b);
+                            k = k + 1;
+                        }
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        sph_free(lens_buf as *void);
+        sp_huff_destroy(lit_tree);
+        sp_huff_destroy(dist_tree);
+        sp_huff_destroy(cl_tree);
+
+        if (!ok) {
+            sp_byte_buf_destroy(out);
+            return sp_byte_buf_empty();
+        }
+        return out;
+    }
+}
+
+fn sp_png_paeth(a: i32, b: i32, c: i32): i32 {
+    let p: i32 = a + b - c;
+    mut pa: i32 = p - a; if (pa < 0) { pa = -pa; }
+    mut pb: i32 = p - b; if (pb < 0) { pb = -pb; }
+    mut pc: i32 = p - c; if (pc < 0) { pc = -pc; }
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+fn sp_decode_png(buf: *SpByteBuf): SpDecodedImage {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len < (33 as i64)) {
+            return sp_decoded_image_empty();
+        }
+        let d: *void = (*buf).data;
+        // PNG signature: 137 80 78 71 13 10 26 10
+        if (sp_byte_get(d, 0 as i64) != 137 || sp_byte_get(d, 1 as i64) != 80 ||
+            sp_byte_get(d, 2 as i64) != 78  || sp_byte_get(d, 3 as i64) != 71 ||
+            sp_byte_get(d, 4 as i64) != 13  || sp_byte_get(d, 5 as i64) != 10 ||
+            sp_byte_get(d, 6 as i64) != 26  || sp_byte_get(d, 7 as i64) != 10) {
+            return sp_decoded_image_empty();
+        }
+
+        mut r: SpByteReader = sp_byte_reader_make(buf);
+        r.pos = 8 as i64;
+
+        mut w: i32 = 0;
+        mut h: i32 = 0;
+        mut bit_depth: i32 = 0;
+        mut color_type: i32 = 0;
+        mut interlace: i32 = 0;
+        mut ihdr_seen: bool = false;
+
+        mut idat: SpByteBuf = sp_byte_buf_create(1024 as i64);
+        mut plte: *i32 = 0 as *i32;
+        mut plte_len: i32 = 0;
+
+        while (sp_br_remaining(&r) >= (12 as i64)) {
+            let chunk_len: i64 = sp_br_u32_be(&r);
+            let t0: i32 = sp_br_u8(&r);
+            let t1: i32 = sp_br_u8(&r);
+            let t2: i32 = sp_br_u8(&r);
+            let t3: i32 = sp_br_u8(&r);
+            let data_pos: i64 = r.pos;
+            if (data_pos + chunk_len + (4 as i64) > (*buf).len) { break; }
+
+            // IHDR = 73,72,68,82
+            if (t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 && chunk_len >= (13 as i64)) {
+                w = sp_br_u32_be(&r) as i32;
+                h = sp_br_u32_be(&r) as i32;
+                bit_depth = sp_br_u8(&r);
+                color_type = sp_br_u8(&r);
+                sp_br_u8(&r); // compression
+                sp_br_u8(&r); // filter
+                interlace = sp_br_u8(&r);
+                ihdr_seen = true;
+            }
+            // PLTE = 80,76,84,69
+            else if (t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69) {
+                plte_len = (chunk_len / (3 as i64)) as i32;
+                if (plte_len > 0 && plte_len <= 256) {
+                    if ((plte as i64) == (0 as i64)) {
+                        plte = sph_alloc((256 as i64) * (4 as i64)) as *i32;
+                    }
+                    mut pi: i32 = 0;
+                    while (pi < plte_len) {
+                        let pr: i32 = sp_br_u8(&r);
+                        let pg: i32 = sp_br_u8(&r);
+                        let pb: i32 = sp_br_u8(&r);
+                        *(((plte as i64) + ((pi * 4) as i64)) as *i32) = sp_pack_argb(255, pr, pg, pb);
+                        pi = pi + 1;
+                    }
+                }
+            }
+            // tRNS = 116,82,78,83 (for indexed palette alpha)
+            else if (t0 == 116 && t1 == 82 && t2 == 78 && t3 == 83 && (plte as i64) != (0 as i64)) {
+                mut ti: i32 = 0;
+                while (ti < (chunk_len as i32) && ti < plte_len) {
+                    let pa: i32 = sp_br_u8(&r);
+                    let p_ptr: *i32 = ((plte as i64) + ((ti * 4) as i64)) as *i32;
+                    *p_ptr = ((*p_ptr) & 16777215) | ((pa & 255) << 24);
+                    ti = ti + 1;
+                }
+            }
+            // IDAT = 73,68,65,84
+            else if (t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84) {
+                mut k: i64 = 0 as i64;
+                while (k < chunk_len) {
+                    sp_byte_buf_append_u8(&idat, sp_byte_get(d, data_pos + k));
+                    k = k + (1 as i64);
+                }
+            }
+            // IEND = 73,69,78,68
+            else if (t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68) {
+                break;
+            }
+
+            r.pos = data_pos + chunk_len + (4 as i64); // skip CRC32
+        }
+
+        mut spp: i32 = 0;
+        if (color_type == 0) { spp = 1; }
+        else if (color_type == 2) { spp = 3; }
+        else if (color_type == 3) { spp = 1; }
+        else if (color_type == 4) { spp = 2; }
+        else if (color_type == 6) { spp = 4; }
+
+        if (!ihdr_seen || w <= 0 || h <= 0 || w > 16384 || h > 16384 || bit_depth != 8 || spp == 0 || interlace != 0) {
+            sp_byte_buf_destroy(idat);
+            if ((plte as i64) != (0 as i64)) { sph_free(plte as *void); }
+            return sp_decoded_image_empty();
+        }
+
+        let stride: i64 = ((w as i64) * (spp as i64));
+        let expected_raw: i64 = (h as i64) * (stride + (1 as i64));
+        mut raw: SpByteBuf = sp_inflate_zlib(&idat, expected_raw);
+        sp_byte_buf_destroy(idat);
+
+        if (raw.len < expected_raw) {
+            sp_byte_buf_destroy(raw);
+            if ((plte as i64) != (0 as i64)) { sph_free(plte as *void); }
+            return sp_decoded_image_empty();
+        }
+
+        // Unfilter scanlines in-place (excluding filter byte)
+        let unfilt: *void = sph_alloc((expected_raw + (3 as i64)) & ~(3 as i64));
+        memset(unfilt, 0, (expected_raw + (3 as i64)) & ~(3 as i64));
+
+        mut y: i32 = 0;
+        while (y < h) {
+            let src_row: i64 = (y as i64) * (stride + (1 as i64));
+            let ftype: i32 = sp_byte_get(raw.data, src_row);
+            let dst_row: i64 = (y as i64) * stride;
+            let prev_row: i64 = ((y - 1) as i64) * stride;
+
+            mut x: i64 = 0 as i64;
+            while (x < stride) {
+                let raw_b: i32 = sp_byte_get(raw.data, src_row + (1 as i64) + x);
+                mut a_b: i32 = 0;
+                mut b_b: i32 = 0;
+                mut c_b: i32 = 0;
+                if (x >= (spp as i64)) { a_b = sp_byte_get(unfilt, dst_row + x - (spp as i64)); }
+                if (y > 0) { b_b = sp_byte_get(unfilt, prev_row + x); }
+                if (x >= (spp as i64) && y > 0) { c_b = sp_byte_get(unfilt, prev_row + x - (spp as i64)); }
+
+                mut recon: i32 = raw_b;
+                if (ftype == 1) { recon = (raw_b + a_b) & 255; }
+                else if (ftype == 2) { recon = (raw_b + b_b) & 255; }
+                else if (ftype == 3) { recon = (raw_b + ((a_b + b_b) >> 1)) & 255; }
+                else if (ftype == 4) { recon = (raw_b + sp_png_paeth(a_b, b_b, c_b)) & 255; }
+                sp_byte_set(unfilt, dst_row + x, recon);
+                x = x + (1 as i64);
+            }
+            y = y + 1;
+        }
+        sp_byte_buf_destroy(raw);
+
+        let out_bytes: i64 = ((w as i64) * (h as i64)) * (4 as i64);
+        let out_px: *i32 = sph_alloc(out_bytes) as *i32;
+
+        y = 0;
+        while (y < h) {
+            let row_off: i64 = (y as i64) * stride;
+            mut x: i32 = 0;
+            while (x < w) {
+                let p_off: i64 = row_off + ((x as i64) * (spp as i64));
+                mut argb: i32 = -1;
+                if (color_type == 6) {
+                    let cr: i32 = sp_byte_get(unfilt, p_off);
+                    let cg: i32 = sp_byte_get(unfilt, p_off + (1 as i64));
+                    let cb: i32 = sp_byte_get(unfilt, p_off + (2 as i64));
+                    let ca: i32 = sp_byte_get(unfilt, p_off + (3 as i64));
+                    argb = sp_pack_argb(ca, cr, cg, cb);
+                } else if (color_type == 2) {
+                    let cr: i32 = sp_byte_get(unfilt, p_off);
+                    let cg: i32 = sp_byte_get(unfilt, p_off + (1 as i64));
+                    let cb: i32 = sp_byte_get(unfilt, p_off + (2 as i64));
+                    argb = sp_pack_argb(255, cr, cg, cb);
+                } else if (color_type == 0) {
+                    let g: i32 = sp_byte_get(unfilt, p_off);
+                    argb = sp_pack_argb(255, g, g, g);
+                } else if (color_type == 4) {
+                    let g: i32 = sp_byte_get(unfilt, p_off);
+                    let ca: i32 = sp_byte_get(unfilt, p_off + (1 as i64));
+                    argb = sp_pack_argb(ca, g, g, g);
+                } else if (color_type == 3) {
+                    let idx: i32 = sp_byte_get(unfilt, p_off);
+                    if ((plte as i64) != (0 as i64) && idx < plte_len) {
+                        argb = *(((plte as i64) + ((idx * 4) as i64)) as *i32);
+                    } else {
+                        argb = sp_pack_argb(255, 255, 0, 255);
+                    }
+                }
+                let dst_i: i64 = ((y as i64) * (w as i64)) + (x as i64);
+                *(((out_px as i64) + (dst_i * (4 as i64))) as *i32) = argb;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+
+        sph_free(unfilt);
+        if ((plte as i64) != (0 as i64)) { sph_free(plte as *void); }
+        return SpDecodedImage {
+            valid: true,
+            width: w,
+            height: h,
+            pixels: out_px,
+            byte_size: out_bytes,
+        };
+    }
+}
+
+// Auto-detect PNG -> BMP -> TGA
+fn sp_decode_image_bytes(buf: *SpByteBuf): SpDecodedImage {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len < (4 as i64)) {
+            return sp_decoded_image_empty();
+        }
+        let d: *void = (*buf).data;
+        if (sp_byte_get(d, 0 as i64) == 137 && sp_byte_get(d, 1 as i64) == 80) {
+            return sp_decode_png(buf);
+        }
+        if (sp_byte_get(d, 0 as i64) == 66 && sp_byte_get(d, 1 as i64) == 77) {
+            return sp_decode_bmp(buf);
+        }
+        return sp_decode_tga(buf);
+    }
+}
+
+fn sp_decode_image_file(path: string): SpDecodedImage {
+    mut buf: SpByteBuf = sp_byte_buf_from_file(path);
+    if (buf.len <= (0 as i64)) {
+        sp_byte_buf_destroy(buf);
+        return sp_decoded_image_empty();
+    }
+    let img: SpDecodedImage = sp_decode_image_bytes(&buf);
+    sp_byte_buf_destroy(buf);
+    return img;
+}

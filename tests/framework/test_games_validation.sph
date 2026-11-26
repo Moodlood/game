@@ -1,0 +1,120 @@
+<?php
+
+// ============================================================================
+// Phase 11 Test: Independent Game Validation (v0.8.0)
+// Exercises all 4 independent games via strictly public framework APIs:
+//   1. Bigfoot Platformer (bigfoot_fw.sph)
+//   2. Top-Down RPG (rpg_core.sph)
+//   3. Space Shooter (shooter_core.sph)
+//   4. Grid Puzzle Game (puzzle_core.sph)
+// Verifies gameplay state, AI/A*, physics collisions, undo/redo, save/load,
+// input remapping, headless rendering, and zero heap leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+import "../../games/bigfoot/bigfoot_fw.sph";
+import "../../games/topdown_rpg/rpg_core.sph";
+import "../../games/space_shooter/shooter_core.sph";
+import "../../games/puzzle_game/puzzle_core.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    // 1. Bigfoot Platformer Pure-Framework Scene
+    let bf: *SpBigfootFwScene = sp_bf_fw_create();
+    mut i: i32 = 0;
+    while (i < 15) {
+        sp_bf_fw_step(bf, 0.016 as f32);
+        i = i + 1;
+    }
+    assert_true(sp_bf_fw_player_y(bf) > (120.0 as f32), "FAIL: Bigfoot gravity step", fails);
+    sp_bf_fw_destroy(bf);
+
+    // 2. Top-Down RPG
+    let rpg: *SpRpgGame = sp_rpg_create();
+    sp_rpg_interact_npc(rpg);
+    unsafe {
+        assert_true((*rpg).dialogue_open && (*rpg).quest_stage == 1 && (*rpg).potions == 3, "FAIL: RPG NPC quest", fails);
+        let old_ex: f32 = (*rpg).enemy_x;
+        sp_rpg_step(rpg, 1.0 as f32, 0.0 as f32, 0.1 as f32);
+        assert_true((*rpg).player_x > (96.0 as f32) && (*rpg).enemy_x != old_ex, "FAIL: RPG move + A*", fails);
+        let sav_p: string = "bin/tests/rpg_slot1.sav";
+        let tmp_p: string = "bin/tests/rpg_slot1.tmp";
+        assert_true(sp_rpg_save_slot(rpg, sav_p, tmp_p), "FAIL: RPG save", fails);
+        sp_rpg_setup_map(rpg, 1);
+        assert_true((*rpg).map_id == 1, "FAIL: RPG map switch", fails);
+        assert_true(sp_rpg_load_slot(rpg, sav_p) && (*rpg).map_id == 0 && (*rpg).quest_stage == 1, "FAIL: RPG load", fails);
+        sph_file_delete(sav_p);
+    }
+    sp_rpg_destroy(rpg);
+
+    // 3. Space Shooter
+    let sh: *SpShooterGame = sp_shooter_create();
+    assert_true(sp_shooter_spawn_wave(sh, 4) == 4, "FAIL: Shooter spawn wave", fails);
+    unsafe {
+        // Align player with first enemy at x=80 and fire
+        (*sh).player_x = 80.0 as f32;
+        assert_true(sp_shooter_fire(sh), "FAIL: Shooter fire", fails);
+        mut s_step: i32 = 0;
+        while (s_step < 70) {
+            sp_shooter_step(sh, 0.0 as f32, 0.016 as f32);
+            s_step = s_step + 1;
+        }
+        assert_true((*sh).score >= 100, "FAIL: Shooter collision score", fails);
+    }
+    sp_shooter_destroy(sh);
+
+    // 4. Puzzle Game (Sokoban + Undo/Redo + Input Rebind + Save + Render)
+    let pz: *SpPuzzleGame = sp_puzzle_create();
+    unsafe {
+        assert_true(sp_input_rebind_key((*pz).input, puz_act_undo(), sp_key_z(), sp_key_r()), "FAIL: Puzzle rebind", fails);
+        // Push crate from (3,3) right to (5,3)
+        assert_true(sp_puzzle_try_move(pz, 1, 0), "FAIL: Puzzle move 1", fails);
+        assert_true(sp_puzzle_try_move(pz, 1, 0), "FAIL: Puzzle move 2", fails);
+        assert_true((*pz).solved, "FAIL: Puzzle solved", fails);
+        assert_true(sp_puzzle_undo(pz) && !(*pz).solved, "FAIL: Puzzle undo", fails);
+        assert_true(sp_puzzle_redo(pz) && (*pz).solved, "FAIL: Puzzle redo", fails);
+        let p_sav: string = "bin/tests/puzzle_prog.sav";
+        let p_tmp: string = "bin/tests/puzzle_prog.tmp";
+        assert_true(sp_puzzle_save_progress(pz, p_sav, p_tmp), "FAIL: Puzzle save", fails);
+        sph_file_delete(p_sav);
+    }
+
+    mut cvs: SpCanvas = sp_canvas_create_offscreen(480, 480);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(8);
+    mut cback = new SpCanvasBackend();
+    cback.state = sp_canvas_state_create(&cvs, &tmgr, 480, 480);
+    cback.begin_frame(-15395562);
+    sp_puzzle_render(pz, cback);
+    cback.end_frame();
+    mut rstats: SpRenderStats = sp_render_stats_zero(sp_backend_kind_software());
+    cback.get_stats(&rstats);
+    assert_true(rstats.quads_submitted >= 60, "FAIL: Puzzle render quads", fails);
+    sp_canvas_state_destroy(cback.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+    sp_puzzle_destroy(pz);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_games_validation!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_games_validation (Bigfoot, RPG, Space Shooter, Puzzle, zero leaks)");
+    return 0;
+}
+

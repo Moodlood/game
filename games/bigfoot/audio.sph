@@ -1,0 +1,26 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Game-Specific Sound Effects & BGM Mapping
+// ============================================================================
+
+import "../../framework/audio/audio_legacy.sph";
+
+fn bf_audio_play_jump(): void     { sp_audio_compat_play_sfx(1); }
+fn bf_audio_play_coin(): void     { sp_audio_compat_play_sfx(2); }
+fn bf_audio_play_stomp(): void    { sp_audio_compat_play_sfx(3); }
+fn bf_audio_play_hurt(): void     { sp_audio_compat_play_sfx(4); }
+fn bf_audio_play_spring(): void   { sp_audio_compat_play_sfx(5); }
+fn bf_audio_play_victory(): void  { sp_audio_compat_play_sfx(6); }
+fn bf_audio_play_laser(): void    { sp_audio_compat_play_sfx(7); }
+fn bf_audio_play_boss_hit(): void { sp_audio_compat_play_sfx(8); }
+fn bf_audio_play_crumble(): void  { sp_audio_compat_play_sfx(9); }
+
+fn bf_audio_set_bgm(track_id: i32): void {
+    sp_audio_compat_set_bgm(track_id);
+}
+
+fn bf_audio_toggle_mute(): void {
+    sp_audio_compat_toggle_mute();
+}
+

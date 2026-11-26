@@ -1,0 +1,358 @@
+<?php
+
+// ============================================================================
+// Independent Demo 3: Arcade Space Shooter (Strictly Public Framework APIs)
+// Features: Object-pooled bullets/enemies, wave spawner, steering AI,
+// spatial-hash physics collisions, SIMD particle trails, HUD, AudioMixer.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+struct SpShooterBullet {
+    active: i32,
+    x: f32,
+    y: f32,
+    vy: f32,
+    body_idx: i32,
+    body_gen: i32,
+}
+
+struct SpShooterEnemy {
+    active: i32,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    hp: i32,
+    body_idx: i32,
+    body_gen: i32,
+}
+
+struct SpShooterGame {
+    pw: *SpPhysicsWorld,
+    bullet_pool: *SpBlockPool,
+    bullets: *SpShooterBullet,
+    enemies: *SpShooterEnemy,
+    max_bullets: i32,
+    max_enemies: i32,
+    particles: *SpParticlePool,
+    emitter: *SpParticleEmitter,
+    mixer: *SpAudioMixer,
+    ui: *SpUiContext,
+
+    player_x: f32,
+    player_y: f32,
+    score: i32,
+    wave: i32,
+    lives: i32,
+    game_over: bool,
+    fire_cd: f32,
+}
+
+fn sp_shooter_create(): *SpShooterGame {
+    unsafe {
+        let g: *SpShooterGame = sph_alloc(sizeof(SpShooterGame) as i64) as *SpShooterGame;
+        memset(g as *void, 0, sizeof(SpShooterGame) as i64);
+
+        let pw_p: *SpPhysicsWorld = sph_alloc(sizeof(SpPhysicsWorld) as i64) as *SpPhysicsWorld;
+        mut pw_v: SpPhysicsWorld = sp_phys_world_create(0.0 as f32, 0.0 as f32, 128);
+        memcpy(pw_p as *void, (&pw_v) as *void, sizeof(SpPhysicsWorld) as i64);
+        (*g).pw = pw_p;
+
+        (*g).max_bullets = 32;
+        (*g).max_enemies = 16;
+        (*g).bullet_pool = sp_blkpool_create(sizeof(SpShooterBullet) as i64, (*g).max_bullets);
+        (*g).bullets = sph_alloc(((*g).max_bullets as i64) * (sizeof(SpShooterBullet) as i64)) as *SpShooterBullet;
+        (*g).enemies = sph_alloc(((*g).max_enemies as i64) * (sizeof(SpShooterEnemy) as i64)) as *SpShooterEnemy;
+        memset((*g).bullets as *void, 0, ((*g).max_bullets as i64) * (sizeof(SpShooterBullet) as i64));
+        memset((*g).enemies as *void, 0, ((*g).max_enemies as i64) * (sizeof(SpShooterEnemy) as i64));
+
+        let pp_p: *SpParticlePool = sph_alloc(sizeof(SpParticlePool) as i64) as *SpParticlePool;
+        mut pp_v: SpParticlePool = sp_particle_pool_create(256);
+        memcpy(pp_p as *void, (&pp_v) as *void, sizeof(SpParticlePool) as i64);
+        (*g).particles = pp_p;
+
+        let em_p: *SpParticleEmitter = sph_alloc(sizeof(SpParticleEmitter) as i64) as *SpParticleEmitter;
+        mut em_v: SpParticleEmitter = sp_emitter_default(320.0 as f32, 420.0 as f32);
+        memcpy(em_p as *void, (&em_v) as *void, sizeof(SpParticleEmitter) as i64);
+        (*g).emitter = em_p;
+
+        let mx_p: *SpAudioMixer = sph_alloc(sizeof(SpAudioMixer) as i64) as *SpAudioMixer;
+        mut mx_v: SpAudioMixer = sp_audio_mixer_create(44100, 16);
+        memcpy(mx_p as *void, (&mx_v) as *void, sizeof(SpAudioMixer) as i64);
+        (*g).mixer = mx_p;
+        sp_audio_set_bus_volume((*g).mixer, sp_audio_bus_sfx(), 0.8 as f32);
+        sp_audio_set_bus_volume((*g).mixer, sp_audio_bus_music(), 0.5 as f32);
+
+        (*g).ui = sp_ui_ctx_create(16, 640.0 as f32, 480.0 as f32);
+        let root: SpUiId = sp_ui_root_id((*g).ui);
+        let hud: SpUiId = sp_ui_create_widget((*g).ui, sp_ui_panel(), root);
+        let hp: *SpUiNode = sp_ui_get_node((*g).ui, hud);
+        (*hp).anchor = sp_anchor_tl();
+        (*hp).w = 640.0 as f32;
+        (*hp).h = 28.0 as f32;
+        sp_ui_layout_solve((*g).ui);
+
+        (*g).player_x = 320.0 as f32;
+        (*g).player_y = 410.0 as f32;
+        (*g).wave = 1;
+        (*g).lives = 3;
+        (*g).game_over = false;
+        return g;
+    }
+}
+
+fn sp_shooter_destroy(g: *SpShooterGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        sp_ui_ctx_destroy((*g).ui);
+
+        mut mx_v: SpAudioMixer = *((*g).mixer);
+        sp_audio_mixer_destroy(mx_v);
+        sph_free((*g).mixer as *void);
+
+        sph_free((*g).emitter as *void);
+
+        mut pp_v: SpParticlePool = *((*g).particles);
+        sp_particle_pool_destroy(pp_v);
+        sph_free((*g).particles as *void);
+
+        if (((*g).bullets as i64) != (0 as i64)) { sph_free((*g).bullets as *void); }
+        if (((*g).enemies as i64) != (0 as i64)) { sph_free((*g).enemies as *void); }
+        sp_blkpool_destroy((*g).bullet_pool);
+
+        mut pw_v: SpPhysicsWorld = *((*g).pw);
+        sp_phys_world_destroy(pw_v);
+        sph_free((*g).pw as *void);
+
+        sph_free(g as *void);
+    }
+}
+
+fn sp_shooter_spawn_wave(g: *SpShooterGame, count: i32): i32 {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return 0; }
+        mut spawned: i32 = 0;
+        mut i: i32 = 0;
+        while (i < (*g).max_enemies && spawned < count) {
+            let ep: *SpShooterEnemy = (((*g).enemies as i64) + ((i as i64) * (sizeof(SpShooterEnemy) as i64))) as *SpShooterEnemy;
+            if ((*ep).active == 0) {
+                (*ep).active = 1;
+                (*ep).x = 80.0 as f32 + (spawned as f32) * (90.0 as f32);
+                (*ep).y = 60.0 as f32;
+                (*ep).vx = 0.0 as f32;
+                (*ep).vy = 40.0 as f32;
+                (*ep).hp = 1;
+                mut desc: SpRigidBodyDesc = sp_rb_desc_default(sp_rb_kinematic(), (*ep).x, (*ep).y);
+                mut shp: SpShape2D = sp_shape_make_aabb(12.0 as f32, 12.0 as f32);
+                let bid: SpBodyId = sp_phys_create_body((*g).pw, &desc, &shp);
+                (*ep).body_idx = bid.index;
+                (*ep).body_gen = bid.generation;
+                spawned = spawned + 1;
+            }
+            i = i + 1;
+        }
+        return spawned;
+    }
+}
+
+fn sp_shooter_reset(g: *SpShooterGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        mut i: i32 = 0;
+        while (i < (*g).max_bullets) {
+            let bp: *SpShooterBullet = (((*g).bullets as i64) + ((i as i64) * (sizeof(SpShooterBullet) as i64))) as *SpShooterBullet;
+            (*bp).active = 0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < (*g).max_enemies) {
+            let ep: *SpShooterEnemy = (((*g).enemies as i64) + ((i as i64) * (sizeof(SpShooterEnemy) as i64))) as *SpShooterEnemy;
+            (*ep).active = 0;
+            i = i + 1;
+        }
+        (*g).player_x = 320.0 as f32;
+        (*g).player_y = 410.0 as f32;
+        (*g).score = 0;
+        (*g).wave = 1;
+        (*g).lives = 3;
+        (*g).game_over = false;
+        sp_shooter_spawn_wave(g, 5);
+    }
+}
+
+fn sp_shooter_fire(g: *SpShooterGame): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64) || (*g).game_over) { return false; }
+        mut i: i32 = 0;
+        while (i < (*g).max_bullets) {
+            let bp: *SpShooterBullet = (((*g).bullets as i64) + ((i as i64) * (sizeof(SpShooterBullet) as i64))) as *SpShooterBullet;
+            if ((*bp).active == 0) {
+                let blk: *void = sp_blkpool_alloc((*g).bullet_pool);
+                if ((blk as i64) == (0 as i64)) { return false; }
+                sp_blkpool_free((*g).bullet_pool, blk);
+                (*bp).active = 1;
+                (*bp).x = (*g).player_x;
+                (*bp).y = (*g).player_y - (18.0 as f32);
+                (*bp).vy = -380.0 as f32;
+                mut desc: SpRigidBodyDesc = sp_rb_desc_default(sp_rb_kinematic(), (*bp).x, (*bp).y);
+                mut shp: SpShape2D = sp_shape_make_aabb(4.0 as f32, 8.0 as f32);
+                let bid: SpBodyId = sp_phys_create_body((*g).pw, &desc, &shp);
+                (*bp).body_idx = bid.index;
+                (*bp).body_gen = bid.generation;
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sp_shooter_step(g: *SpShooterGame, move_x: f32, dt: f32): void {
+    unsafe {
+        if ((g as i64) == (0 as i64) || (*g).game_over) { return; }
+        if ((*g).fire_cd > (0.0 as f32)) { (*g).fire_cd = (*g).fire_cd - dt; }
+        (*g).player_x = sp_clamp_f32((*g).player_x + move_x * (240.0 as f32) * dt, 24.0 as f32, 616.0 as f32);
+        let em: *SpParticleEmitter = (*g).emitter;
+        (*em).x = (*g).player_x;
+        (*em).y = (*g).player_y + (12.0 as f32);
+        sp_emitter_burst((*g).particles, em, 1);
+        sp_particle_pool_update_simd((*g).particles, em, dt);
+
+        mut i: i32 = 0;
+        while (i < (*g).max_bullets) {
+            let bp: *SpShooterBullet = (((*g).bullets as i64) + ((i as i64) * (sizeof(SpShooterBullet) as i64))) as *SpShooterBullet;
+            if ((*bp).active != 0) {
+                (*bp).y = (*bp).y + (*bp).vy * dt;
+                let bid = SpBodyId { index: (*bp).body_idx, generation: (*bp).body_gen };
+                let rb: *SpRigidBody2D = sp_phys_get_body((*g).pw, bid);
+                if ((rb as i64) != (0 as i64)) { (*rb).x = (*bp).x; (*rb).y = (*bp).y; }
+                if ((*bp).y < (-20.0 as f32)) {
+                    (*bp).active = 0;
+                    sp_phys_destroy_body((*g).pw, bid);
+                }
+            }
+            i = i + 1;
+        }
+
+        mut tgt = SpVec2 { x: (*g).player_x, y: (*g).player_y };
+        mut active_enemies: i32 = 0;
+        mut e_i: i32 = 0;
+        while (e_i < (*g).max_enemies) {
+            let ep: *SpShooterEnemy = (((*g).enemies as i64) + ((e_i as i64) * (sizeof(SpShooterEnemy) as i64))) as *SpShooterEnemy;
+            if ((*ep).active != 0) {
+                active_enemies = active_enemies + 1;
+                mut pos = SpVec2 { x: (*ep).x, y: (*ep).y };
+                mut des = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+                sp_steer_seek_ptr(&pos, &tgt, 65.0 as f32, &des);
+                (*ep).x = (*ep).x + des.x * dt;
+                (*ep).y = (*ep).y + des.y * dt;
+                let ebid = SpBodyId { index: (*ep).body_idx, generation: (*ep).body_gen };
+                let rb: *SpRigidBody2D = sp_phys_get_body((*g).pw, ebid);
+                if ((rb as i64) != (0 as i64)) { (*rb).x = (*ep).x; (*rb).y = (*ep).y; }
+
+                // Player collision
+                if (sp_abs_f32((*ep).x - (*g).player_x) < (20.0 as f32) && sp_abs_f32((*ep).y - (*g).player_y) < (20.0 as f32)) {
+                    (*ep).active = 0;
+                    sp_phys_destroy_body((*g).pw, ebid);
+                    (*g).lives = (*g).lives - 1;
+                    if ((*g).lives <= 0) { (*g).game_over = true; }
+                } else {
+                    mut b_i: i32 = 0;
+                    while (b_i < (*g).max_bullets) {
+                        let bp: *SpShooterBullet = (((*g).bullets as i64) + ((b_i as i64) * (sizeof(SpShooterBullet) as i64))) as *SpShooterBullet;
+                        if ((*bp).active != 0 && sp_abs_f32((*bp).x - (*ep).x) < (16.0 as f32) && sp_abs_f32((*bp).y - (*ep).y) < (16.0 as f32)) {
+                            (*bp).active = 0;
+                            let bbid = SpBodyId { index: (*bp).body_idx, generation: (*bp).body_gen };
+                            sp_phys_destroy_body((*g).pw, bbid);
+                            (*ep).active = 0;
+                            sp_phys_destroy_body((*g).pw, ebid);
+                            (*g).score = (*g).score + 100;
+                            sp_emitter_burst((*g).particles, em, 8);
+                            break;
+                        }
+                        b_i = b_i + 1;
+                    }
+                }
+            }
+            e_i = e_i + 1;
+        }
+        if (active_enemies == 0 && !(*g).game_over) {
+            (*g).wave = (*g).wave + 1;
+            sp_shooter_spawn_wave(g, 5);
+        }
+        sp_phys_world_step((*g).pw, dt);
+    }
+}
+
+fn sp_shooter_render(g: *SpShooterGame, backend: SpRenderBackend): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        // Background starfield
+        mut si: i32 = 0;
+        while (si < 24) {
+            let sx: f32 = ((si * 97 + 31) % 620 + 10) as f32;
+            let sy: f32 = ((si * 67 + 43) % 410 + 36) as f32;
+            let sq = sp_quad_cmd(sx, sy, 2.0 as f32, 2.0 as f32, sp_color_to_u32(sp_color(140, 160, 200, 180)), true);
+            backend.draw_quad(&sq);
+            si = si + 1;
+        }
+
+        // Player thruster & particles
+        let pp: *SpParticlePool = (*g).particles;
+        mut pi: i32 = 0;
+        while (pi < (*pp).capacity) {
+            let act_p: *i32 = (((*pp).active as i64) + ((pi as i64) * (4 as i64))) as *i32;
+            if (*act_p != 0) {
+                let px: f32 = *(((((*pp).px) as i64) + ((pi as i64) * (4 as i64))) as *f32);
+                let py: f32 = *(((((*pp).py) as i64) + ((pi as i64) * (4 as i64))) as *f32);
+                let ptq = sp_quad_cmd(px - (1.0 as f32), py - (1.0 as f32), 3.0 as f32, 3.0 as f32, sp_col_cyan(), true);
+                backend.draw_quad(&ptq);
+            }
+            pi = pi + 1;
+        }
+
+        // Player ship (wings + cockpit)
+        let wing_q = sp_quad_cmd((*g).player_x - (16.0 as f32), (*g).player_y - (4.0 as f32), 32.0 as f32, 12.0 as f32, sp_color_to_u32(sp_color(50, 150, 230, 255)), true);
+        backend.draw_quad(&wing_q);
+        let pq = sp_quad_cmd((*g).player_x - (8.0 as f32), (*g).player_y - (14.0 as f32), 16.0 as f32, 22.0 as f32, sp_color_to_u32(sp_color(120, 230, 255, 255)), true);
+        backend.draw_quad(&pq);
+
+        mut i: i32 = 0;
+        while (i < (*g).max_bullets) {
+            let bp: *SpShooterBullet = (((*g).bullets as i64) + ((i as i64) * (sizeof(SpShooterBullet) as i64))) as *SpShooterBullet;
+            if ((*bp).active != 0) {
+                let bq = sp_quad_cmd((*bp).x - (3.0 as f32), (*bp).y - (6.0 as f32), 6.0 as f32, 12.0 as f32, sp_color_to_u32(sp_color(255, 240, 90, 255)), true);
+                backend.draw_quad(&bq);
+            }
+            i = i + 1;
+        }
+        mut e: i32 = 0;
+        while (e < (*g).max_enemies) {
+            let ep: *SpShooterEnemy = (((*g).enemies as i64) + ((e as i64) * (sizeof(SpShooterEnemy) as i64))) as *SpShooterEnemy;
+            if ((*ep).active != 0) {
+                let eq = sp_quad_cmd((*ep).x - (12.0 as f32), (*ep).y - (12.0 as f32), 24.0 as f32, 24.0 as f32, sp_color_to_u32(sp_color(245, 70, 95, 255)), true);
+                backend.draw_quad(&eq);
+            }
+            e = e + 1;
+        }
+        sp_ui_render((*g).ui, backend);
+
+        mut ht = SpRenderTextCmd { x: 12.0 as f32, y: 10.0 as f32, text: "SPACE SHOOTER  [A/D/ARROWS] MOVE  [SPACE] FIRE  [R] RESTART", color: sp_col_cyan(), scale: 1, screen_space: true };
+        backend.draw_text(&ht);
+        mut li: i32 = 0;
+        while (li < (*g).lives) {
+            let lq = sp_quad_cmd(560.0 as f32 + (li as f32) * (18.0 as f32), 8.0 as f32, 12.0 as f32, 12.0 as f32, sp_col_green(), true);
+            backend.draw_quad(&lq);
+            li = li + 1;
+        }
+        if ((*g).game_over) {
+            let go_bg = sp_quad_cmd(170.0 as f32, 190.0 as f32, 300.0 as f32, 80.0 as f32, sp_color_to_u32(sp_color(40, 12, 18, 240)), true);
+            backend.draw_quad(&go_bg);
+            mut got = SpRenderTextCmd { x: 245.0 as f32, y: 215.0 as f32, text: "GAME OVER", color: sp_col_red(), scale: 2, screen_space: true };
+            backend.draw_text(&got);
+            mut rst = SpRenderTextCmd { x: 220.0 as f32, y: 245.0 as f32, text: "PRESS [R] TO RESTART", color: sp_col_white(), scale: 1, screen_space: true };
+            backend.draw_text(&rst);
+        }
+    }
+}

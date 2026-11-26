@@ -1,0 +1,157 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Unified Rendering Interface
+// Defines backend-agnostic 2D draw commands, render statistics, blend modes,
+// and the SpRenderBackend interface (all methods <= 2 GPR args for sphc ABI).
+// ============================================================================
+
+import "../math/geom.sph";
+import "../math/color.sph";
+import "camera.sph";
+import "texture_manager.sph";
+
+fn sp_blend_alpha(): i32    { return 0; }
+fn sp_blend_additive(): i32 { return 1; }
+fn sp_blend_opaque(): i32   { return 2; }
+
+fn sp_backend_kind_none(): i32     { return 0; }
+fn sp_backend_kind_software(): i32 { return 1; }
+fn sp_backend_kind_opengl(): i32   { return 2; }
+
+struct SpRenderStats {
+    draw_calls: i32,
+    batch_flushes: i32,
+    sprites_submitted: i32,
+    quads_submitted: i32,
+    lines_submitted: i32,
+    circles_submitted: i32,
+    culled_sprites: i32,
+    active_backend: i32,
+}
+
+struct SpRenderQuadCmd {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: i32,
+    rotation: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    blend_mode: i32,
+    filled: bool,
+    screen_space: bool,
+}
+
+struct SpRenderTexQuadCmd {
+    texture_id: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    rotation: f32,
+    color: i32,
+    opacity: f32,
+    flip_x: bool,
+    flip_y: bool,
+    blend_mode: i32,
+    screen_space: bool,
+}
+
+struct SpRenderLineCmd {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: i32,
+    screen_space: bool,
+}
+
+struct SpRenderCircleCmd {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: i32,
+    filled: bool,
+    segments: i32,
+    screen_space: bool,
+}
+
+struct SpRenderTextCmd {
+    x: f32,
+    y: f32,
+    text: string,
+    color: i32,
+    scale: i32,
+    screen_space: bool,
+}
+
+// Unified interface for SoftwareCanvas and OpenGL 2D backends.
+// Every method accepts at most 1 explicit argument (<= 2 GPRs with `this`).
+interface SpRenderBackend {
+    fn begin_frame(clear_color: i32): void;
+    fn end_frame(): void;
+    fn set_viewport(rect: *SpRecti): void;
+    fn set_camera(cam: *SpCamera2D): void;
+    fn set_texture_manager(mgr: *SpTextureManager): void;
+    fn draw_quad(cmd: *SpRenderQuadCmd): void;
+    fn draw_textured_quad(cmd: *SpRenderTexQuadCmd): void;
+    fn draw_line(cmd: *SpRenderLineCmd): void;
+    fn draw_circle(cmd: *SpRenderCircleCmd): void;
+    fn draw_text(cmd: *SpRenderTextCmd): void;
+    fn flush_batches(): void;
+    fn get_stats(out_stats: *SpRenderStats): void;
+}
+
+fn sp_render_stats_zero(backend_kind: i32): SpRenderStats {
+    return SpRenderStats {
+        draw_calls: 0,
+        batch_flushes: 0,
+        sprites_submitted: 0,
+        quads_submitted: 0,
+        lines_submitted: 0,
+        circles_submitted: 0,
+        culled_sprites: 0,
+        active_backend: backend_kind,
+    };
+}
+
+fn sp_quad_cmd(x: f32, y: f32, w: f32, h: f32, color: i32, filled: bool): SpRenderQuadCmd {
+    return SpRenderQuadCmd {
+        x: x, y: y, w: w, h: h,
+        color: color,
+        rotation: 0.0 as f32,
+        pivot_x: 0.0 as f32,
+        pivot_y: 0.0 as f32,
+        blend_mode: sp_blend_alpha(),
+        filled: filled,
+        screen_space: false,
+    };
+}
+
+fn sp_tex_quad_cmd(tex_id: i32, sx: i32, sy: i32, sw: i32, sh: i32,
+                   dx: f32, dy: f32, dw: f32, dh: f32): SpRenderTexQuadCmd {
+    return SpRenderTexQuadCmd {
+        texture_id: tex_id,
+        src_x: sx, src_y: sy, src_w: sw, src_h: sh,
+        dst_x: dx, dst_y: dy, dst_w: dw, dst_h: dh,
+        pivot_x: 0.0 as f32,
+        pivot_y: 0.0 as f32,
+        rotation: 0.0 as f32,
+        color: -1,
+        opacity: 1.0 as f32,
+        flip_x: false,
+        flip_y: false,
+        blend_mode: sp_blend_alpha(),
+        screen_space: false,
+    };
+}
+

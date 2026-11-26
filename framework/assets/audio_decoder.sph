@@ -1,0 +1,187 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Pure-SPH WAV Audio Decoder
+// Parses RIFF/WAVE PCM (8-bit unsigned, 16-bit signed, 24-bit signed;
+// mono or stereo) and normalizes output to signed 16-bit PCM (*i16).
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "binary.sph";
+
+struct SpDecodedAudio {
+    valid: bool,
+    sample_rate: i32,
+    channels: i32,
+    bits_per_sample: i32,
+    frame_count: i32,
+    samples: *void, // 16-bit signed little-endian PCM buffer
+    byte_size: i64,
+}
+
+fn sp_decoded_audio_empty(): SpDecodedAudio {
+    unsafe {
+        return SpDecodedAudio {
+            valid: false,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            frame_count: 0,
+            samples: 0 as *void,
+            byte_size: 0 as i64,
+        };
+    }
+}
+
+fn sp_decoded_audio_free(&a: SpDecodedAudio): void {
+    unsafe {
+        if ((a.samples as i64) != (0 as i64)) {
+            sph_free(a.samples);
+            a.samples = 0 as *void;
+        }
+    }
+    a.valid = false;
+    a.frame_count = 0;
+    a.byte_size = 0 as i64;
+}
+
+fn sp_wav_tag_match(buf: *SpByteBuf, off: i64, c0: i32, c1: i32, c2: i32, c3: i32): bool {
+    unsafe {
+        if (off + (4 as i64) > (*buf).len) { return false; }
+        let d: *void = (*buf).data;
+        return sp_byte_get(d, off) == c0 &&
+               sp_byte_get(d, off + (1 as i64)) == c1 &&
+               sp_byte_get(d, off + (2 as i64)) == c2 &&
+               sp_byte_get(d, off + (3 as i64)) == c3;
+    }
+}
+
+fn sp_decode_wav(buf: *SpByteBuf): SpDecodedAudio {
+    unsafe {
+        if ((buf as i64) == (0 as i64) || (*buf).len < (44 as i64)) {
+            return sp_decoded_audio_empty();
+        }
+        // "RIFF" (82,73,70,70) and "WAVE" (87,65,86,69)
+        if (!sp_wav_tag_match(buf, 0 as i64, 82, 73, 70, 70)) { return sp_decoded_audio_empty(); }
+        if (!sp_wav_tag_match(buf, 8 as i64, 87, 65, 86, 69)) { return sp_decoded_audio_empty(); }
+
+        mut r: SpByteReader = sp_byte_reader_make(buf);
+        r.pos = 12 as i64;
+
+        mut fmt_found: bool = false;
+        mut audio_format: i32 = 0;
+        mut channels: i32 = 0;
+        mut sample_rate: i32 = 0;
+        mut bits_per_sample: i32 = 0;
+
+        mut data_off: i64 = 0 as i64;
+        mut data_size: i64 = 0 as i64;
+
+        while (sp_br_remaining(&r) >= (8 as i64)) {
+            let chunk_off: i64 = r.pos;
+            let c0: i32 = sp_br_u8(&r);
+            let c1: i32 = sp_br_u8(&r);
+            let c2: i32 = sp_br_u8(&r);
+            let c3: i32 = sp_br_u8(&r);
+            let chunk_sz: i64 = (sp_br_i32_le(&r) as i64) & (4294967295 as i64);
+
+            // "fmt " = 102, 109, 116, 32
+            if (c0 == 102 && c1 == 109 && c2 == 116 && c3 == 32 && chunk_sz >= (16 as i64)) {
+                audio_format = sp_br_u16_le(&r);
+                channels = sp_br_u16_le(&r);
+                sample_rate = sp_br_i32_le(&r);
+                sp_br_i32_le(&r); // byte_rate
+                sp_br_u16_le(&r); // block_align
+                bits_per_sample = sp_br_u16_le(&r);
+                fmt_found = true;
+            }
+            // "data" = 100, 97, 116, 97
+            else if (c0 == 100 && c1 == 97 && c2 == 116 && c3 == 97) {
+                data_off = r.pos;
+                data_size = chunk_sz;
+                break;
+            }
+
+            let next_pos: i64 = chunk_off + (8 as i64) + chunk_sz + (chunk_sz & (1 as i64));
+            if (next_pos <= chunk_off || next_pos > (*buf).len) { break; }
+            r.pos = next_pos;
+        }
+
+        if (!fmt_found || data_size <= (0 as i64) || audio_format != 1) {
+            return sp_decoded_audio_empty();
+        }
+        if ((channels != 1 && channels != 2) || sample_rate <= 0) {
+            return sp_decoded_audio_empty();
+        }
+        if (bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24) {
+            return sp_decoded_audio_empty();
+        }
+
+        let bytes_per_sample: i32 = bits_per_sample / 8;
+        let frame_bytes: i64 = (channels * bytes_per_sample) as i64;
+        mut avail_bytes: i64 = (*buf).len - data_off;
+        if (data_size < avail_bytes) { avail_bytes = data_size; }
+        let frame_count: i32 = (avail_bytes / frame_bytes) as i32;
+        if (frame_count <= 0) {
+            return sp_decoded_audio_empty();
+        }
+
+        let total_samples: i64 = (frame_count as i64) * (channels as i64);
+        let out_bytes: i64 = ((total_samples * (2 as i64)) + (3 as i64)) & ~(3 as i64);
+        let out_mem: *void = sph_alloc(out_bytes);
+        let src: *void = (*buf).data;
+
+        mut s: i64 = 0 as i64;
+        mut src_pos: i64 = data_off;
+        while (s < total_samples) {
+            mut sample16: i32 = 0;
+            if (bits_per_sample == 8) {
+                let u: i32 = sp_byte_get(src, src_pos);
+                sample16 = (u - 128) << 8;
+                src_pos = src_pos + (1 as i64);
+            } else if (bits_per_sample == 16) {
+                let lo: i32 = sp_byte_get(src, src_pos);
+                let hi: i32 = sp_byte_get(src, src_pos + (1 as i64));
+                mut v: i32 = lo | (hi << 8);
+                if (v >= 32768) { v = v - 65536; }
+                sample16 = v;
+                src_pos = src_pos + (2 as i64);
+            } else {
+                // 24-bit signed little-endian -> take top 16 bits
+                let b1: i32 = sp_byte_get(src, src_pos + (1 as i64));
+                let b2: i32 = sp_byte_get(src, src_pos + (2 as i64));
+                mut v: i32 = b1 | (b2 << 8);
+                if (v >= 32768) { v = v - 65536; }
+                sample16 = v;
+                src_pos = src_pos + (3 as i64);
+            }
+
+            // Write 16-bit sample byte-exact via sp_byte_set
+            let dst_off: i64 = s * (2 as i64);
+            sp_byte_set(out_mem, dst_off, sample16 & 255);
+            sp_byte_set(out_mem, dst_off + (1 as i64), (sample16 >> 8) & 255);
+            s = s + (1 as i64);
+        }
+
+        return SpDecodedAudio {
+            valid: true,
+            sample_rate: sample_rate,
+            channels: channels,
+            bits_per_sample: bits_per_sample,
+            frame_count: frame_count,
+            samples: out_mem,
+            byte_size: out_bytes,
+        };
+    }
+}
+
+fn sp_decode_audio_file(path: string): SpDecodedAudio {
+    mut buf: SpByteBuf = sp_byte_buf_from_file(path);
+    if (buf.len <= (0 as i64)) {
+        sp_byte_buf_destroy(buf);
+        return sp_decoded_audio_empty();
+    }
+    let res: SpDecodedAudio = sp_decode_wav(&buf);
+    sp_byte_buf_destroy(buf);
+    return res;
+}

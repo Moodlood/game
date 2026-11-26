@@ -1,0 +1,129 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Centralized Timestamped Logging System
+// Zero per-message heap string concatenation via SpFmtBuf.
+// ============================================================================
+
+import "runtime_ffi.sph";
+import "error.sph";
+import "fmt.sph";
+
+fn sp_log_level_debug(): i32 { return 0; }
+fn sp_log_level_info(): i32  { return 1; }
+fn sp_log_level_warn(): i32  { return 2; }
+fn sp_log_level_error(): i32 { return 3; }
+fn sp_log_level_fatal(): i32 { return 4; }
+
+struct SpLogger {
+    min_level: i32,
+    console_enabled: bool,
+    file_enabled: bool,
+    file_path: string,
+    start_ms: i64,
+    fmt_buf: SpFmtBuf,
+}
+
+fn sp_log_level_tag(level: i32): string {
+    if (level == 0) { return "DEBUG"; }
+    if (level == 1) { return "INFO "; }
+    if (level == 2) { return "WARN "; }
+    if (level == 3) { return "ERROR"; }
+    return "FATAL";
+}
+
+fn sp_log_create(min_level: i32, console_enabled: bool, file_enabled: bool, file_path: string): SpLogger {
+    if (file_enabled) {
+        // Reset log file cleanly on session start
+        sph_file_write(file_path, "");
+    }
+    return SpLogger {
+        min_level: min_level,
+        console_enabled: console_enabled,
+        file_enabled: file_enabled,
+        file_path: file_path,
+        start_ms: sph_time_millis(),
+        fmt_buf: sp_fmt_create(1024 as i64),
+    };
+}
+
+fn sp_log_destroy(&logger: SpLogger): void {
+    sp_fmt_destroy(logger.fmt_buf);
+}
+
+fn sp_log_begin_line(&logger: SpLogger, level: i32, subsystem: string): void {
+    let now_ms: i64 = sph_time_millis();
+    mut elapsed_ms: i64 = now_ms - logger.start_ms;
+    if (elapsed_ms < (0 as i64)) { elapsed_ms = 0 as i64; }
+    let secs: i64 = elapsed_ms / (1000 as i64);
+    let ms_part: i32 = (elapsed_ms % (1000 as i64)) as i32;
+
+    sp_fmt_reset(logger.fmt_buf);
+    sp_fmt_append_str(logger.fmt_buf, "[+");
+    sp_fmt_append_i64(logger.fmt_buf, secs);
+    sp_fmt_append_str(logger.fmt_buf, ".");
+    sp_fmt_append_i32_pad3(logger.fmt_buf, ms_part);
+    sp_fmt_append_str(logger.fmt_buf, "s] [");
+    sp_fmt_append_str(logger.fmt_buf, sp_log_level_tag(level));
+    sp_fmt_append_str(logger.fmt_buf, "] [");
+    sp_fmt_append_str(logger.fmt_buf, subsystem);
+    sp_fmt_append_str(logger.fmt_buf, "] ");
+}
+
+fn sp_log_emit(&logger: SpLogger): void {
+    if (logger.console_enabled) {
+        sp_fmt_print_line(logger.fmt_buf);
+    }
+    if (logger.file_enabled) {
+        sp_fmt_append_file_line(logger.fmt_buf, logger.file_path);
+    }
+}
+
+fn sp_log_msg(&logger: SpLogger, level: i32, subsystem: string, message: string): void {
+    if (level < logger.min_level) {
+        return;
+    }
+    sp_log_begin_line(logger, level, subsystem);
+    sp_fmt_append_str(logger.fmt_buf, message);
+    sp_log_emit(logger);
+}
+
+fn sp_log_buf(&logger: SpLogger, level: i32, subsystem: string, msg_buf: SpFmtBuf): void {
+    if (level < logger.min_level) {
+        return;
+    }
+    sp_log_begin_line(logger, level, subsystem);
+    sp_fmt_append_buf(logger.fmt_buf, msg_buf);
+    sp_log_emit(logger);
+}
+
+fn sp_log_debug(&logger: SpLogger, subsystem: string, msg: string): void {
+    sp_log_msg(logger, sp_log_level_debug(), subsystem, msg);
+}
+
+fn sp_log_info(&logger: SpLogger, subsystem: string, msg: string): void {
+    sp_log_msg(logger, sp_log_level_info(), subsystem, msg);
+}
+
+fn sp_log_warn(&logger: SpLogger, subsystem: string, msg: string): void {
+    sp_log_msg(logger, sp_log_level_warn(), subsystem, msg);
+}
+
+fn sp_log_error(&logger: SpLogger, subsystem: string, msg: string): void {
+    sp_log_msg(logger, sp_log_level_error(), subsystem, msg);
+}
+
+fn sp_log_fatal(&logger: SpLogger, subsystem: string, msg: string): void {
+    sp_log_msg(logger, sp_log_level_fatal(), subsystem, msg);
+}
+
+fn sp_log_sp_error(&logger: SpLogger, err: SpError): void {
+    if (sp_log_level_error() < logger.min_level) {
+        return;
+    }
+    sp_log_begin_line(logger, sp_log_level_error(), err.subsystem);
+    sp_fmt_append_str(logger.fmt_buf, sp_error_code_name(err.code));
+    sp_fmt_append_str(logger.fmt_buf, ": ");
+    sp_fmt_append_str(logger.fmt_buf, err.message);
+    sp_log_emit(logger);
+}

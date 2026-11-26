@@ -1,0 +1,314 @@
+<?php
+
+// ============================================================================
+// Independent Demo 4: Grid Puzzle Game (Strictly Public Framework APIs)
+// Features: Grid turn/move Sokoban logic, command-history undo/redo, rich
+// UI HUD + tween animations, input remapping, level pack, save progress.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn puz_act_up(): i32    { return 0; }
+fn puz_act_down(): i32  { return 1; }
+fn puz_act_left(): i32  { return 2; }
+fn puz_act_right(): i32 { return 3; }
+fn puz_act_undo(): i32  { return 4; }
+fn puz_act_redo(): i32  { return 5; }
+
+fn puz_tile_floor(): i32  { return 0; }
+fn puz_tile_wall(): i32   { return 1; }
+fn puz_tile_goal(): i32   { return 2; }
+
+struct SpPuzzleMove {
+    old_px: i32, old_py: i32,
+    new_px: i32, new_py: i32,
+    pushed_crate: i32,
+    crate_old_x: i32, crate_old_y: i32,
+    crate_new_x: i32, crate_new_y: i32,
+}
+
+struct SpPuzzleGame {
+    grid_tiles: *i32,
+    crate_tiles: *i32,
+    input: *SpInputSystem,
+    ui: *SpUiContext,
+    banner_idx: i32,
+    banner_gen: i32,
+
+    moves: *SpPuzzleMove,
+    move_cap: i32,
+    move_count: i32,
+    move_cursor: i32,
+
+    px: i32,
+    py: i32,
+    level_idx: i32,
+    turns_taken: i32,
+    solved: bool,
+}
+
+fn sp_puz_get(tiles: *i32, c: i32, r: i32): i32 {
+    if (c < 0 || c >= 8 || r < 0 || r >= 8) { return puz_tile_wall(); }
+    unsafe {
+        let p: *i32 = ((tiles as i64) + (((r * 8 + c) as i64) * (4 as i64))) as *i32;
+        return *p;
+    }
+}
+
+fn sp_puz_set(tiles: *i32, c: i32, r: i32, val: i32): void {
+    if (c < 0 || c >= 8 || r < 0 || r >= 8) { return; }
+    unsafe {
+        let p: *i32 = ((tiles as i64) + (((r * 8 + c) as i64) * (4 as i64))) as *i32;
+        *p = val;
+    }
+}
+
+fn sp_puzzle_load_level(g: *SpPuzzleGame, lvl: i32): void {
+    unsafe {
+        (*g).level_idx = lvl;
+        (*g).move_count = 0;
+        (*g).move_cursor = 0;
+        (*g).turns_taken = 0;
+        (*g).solved = false;
+
+        mut r: i32 = 0;
+        while (r < 8) {
+            mut c: i32 = 0;
+            while (c < 8) {
+                mut base_t: i32 = puz_tile_floor();
+                if (r == 0 || r == 7 || c == 0 || c == 7) { base_t = puz_tile_wall(); }
+                sp_puz_set((*g).grid_tiles, c, r, base_t);
+                sp_puz_set((*g).crate_tiles, c, r, 0);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        let goal_v: i32 = puz_tile_goal();
+        if (lvl == 0) {
+            (*g).px = 2; (*g).py = 3;
+            sp_puz_set((*g).crate_tiles, 3, 3, 1);
+            sp_puz_set((*g).grid_tiles, 5, 3, goal_v);
+        } else {
+            (*g).px = 1; (*g).py = 2;
+            sp_puz_set((*g).crate_tiles, 2, 2, 1);
+            sp_puz_set((*g).crate_tiles, 3, 4, 1);
+            sp_puz_set((*g).grid_tiles, 5, 2, goal_v);
+            sp_puz_set((*g).grid_tiles, 5, 4, goal_v);
+        }
+    }
+}
+
+fn sp_puzzle_create(): *SpPuzzleGame {
+    unsafe {
+        let g: *SpPuzzleGame = sph_alloc(sizeof(SpPuzzleGame) as i64) as *SpPuzzleGame;
+        memset(g as *void, 0, sizeof(SpPuzzleGame) as i64);
+
+        (*g).grid_tiles = sph_alloc((64 * 4) as i64) as *i32;
+        (*g).crate_tiles = sph_alloc((64 * 4) as i64) as *i32;
+        memset((*g).grid_tiles as *void, 0, (64 * 4) as i64);
+        memset((*g).crate_tiles as *void, 0, (64 * 4) as i64);
+
+        (*g).move_cap = 128;
+        (*g).moves = sph_alloc((128 as i64) * (sizeof(SpPuzzleMove) as i64)) as *SpPuzzleMove;
+        memset((*g).moves as *void, 0, (128 as i64) * (sizeof(SpPuzzleMove) as i64));
+
+        let ip: *SpInputSystem = sph_alloc(sizeof(SpInputSystem) as i64) as *SpInputSystem;
+        mut iv: SpInputSystem = sp_input_sys_create(8, 24);
+        memcpy(ip as *void, (&iv) as *void, sizeof(SpInputSystem) as i64);
+        (*g).input = ip;
+        sp_input_register_action((*g).input, puz_act_up());
+        sp_input_register_action((*g).input, puz_act_down());
+        sp_input_register_action((*g).input, puz_act_left());
+        sp_input_register_action((*g).input, puz_act_right());
+        sp_input_register_action((*g).input, puz_act_undo());
+        sp_input_register_action((*g).input, puz_act_redo());
+        sp_input_bind_key((*g).input, puz_act_up(), sp_key_w(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_down(), sp_key_s(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_left(), sp_key_a(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_right(), sp_key_d(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_up(), sp_key_up(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_down(), sp_key_down(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_left(), sp_key_left(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_right(), sp_key_right(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_undo(), sp_key_z(), 1.0 as f32);
+        sp_input_bind_key((*g).input, puz_act_redo(), sp_key_y(), 1.0 as f32);
+
+        (*g).ui = sp_ui_ctx_create(16, 480.0 as f32, 480.0 as f32);
+        let root: SpUiId = sp_ui_root_id((*g).ui);
+        let ban: SpUiId = sp_ui_create_widget((*g).ui, sp_ui_panel(), root);
+        let bp: *SpUiNode = sp_ui_get_node((*g).ui, ban);
+        (*bp).anchor = sp_anchor_tc();
+        (*bp).w = 460.0 as f32;
+        (*bp).h = 34.0 as f32;
+        sp_ui_set_text((*g).ui, ban, "SOKOBAN PUZZLE  |  PUSH CRATE TO GREEN GOAL");
+        (*g).banner_idx = ban.index;
+        (*g).banner_gen = ban.generation;
+        sp_ui_layout_solve((*g).ui);
+        sp_ui_start_tween((*g).ui, ban, 0.0 as f32, -16.0 as f32, 0.25 as f32, 1);
+
+        sp_puzzle_load_level(g, 0);
+        return g;
+    }
+}
+
+fn sp_puzzle_destroy(g: *SpPuzzleGame): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        sp_ui_ctx_destroy((*g).ui);
+
+        mut iv: SpInputSystem = *((*g).input);
+        sp_input_sys_destroy(iv);
+        sph_free((*g).input as *void);
+
+        if (((*g).moves as i64) != (0 as i64)) { sph_free((*g).moves as *void); }
+
+        if (((*g).crate_tiles as i64) != (0 as i64)) { sph_free((*g).crate_tiles as *void); }
+        if (((*g).grid_tiles as i64) != (0 as i64)) { sph_free((*g).grid_tiles as *void); }
+
+        sph_free(g as *void);
+    }
+}
+
+fn sp_puzzle_check_solved(g: *SpPuzzleGame): bool {
+    unsafe {
+        mut goals: i32 = 0;
+        mut ok: bool = true;
+        mut r: i32 = 0;
+        while (r < 8) {
+            mut c: i32 = 0;
+            while (c < 8) {
+                if (sp_puz_get((*g).grid_tiles, c, r) == puz_tile_goal()) {
+                    goals = goals + 1;
+                    if (sp_puz_get((*g).crate_tiles, c, r) == 0) {
+                        ok = false;
+                    }
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        (*g).solved = (goals > 0 && ok);
+        return (*g).solved;
+    }
+}
+
+fn sp_puzzle_try_move(g: *SpPuzzleGame, dx: i32, dy: i32): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64) || (dx == 0 && dy == 0)) { return false; }
+        let nx: i32 = (*g).px + dx;
+        let ny: i32 = (*g).py + dy;
+        if (sp_puz_get((*g).grid_tiles, nx, ny) == puz_tile_wall()) { return false; }
+
+        mut pushed: i32 = 0;
+        mut cx2: i32 = 0;
+        mut cy2: i32 = 0;
+        if (sp_puz_get((*g).crate_tiles, nx, ny) != 0) {
+            cx2 = nx + dx;
+            cy2 = ny + dy;
+            if (sp_puz_get((*g).grid_tiles, cx2, cy2) == puz_tile_wall() || sp_puz_get((*g).crate_tiles, cx2, cy2) != 0) {
+                return false;
+            }
+            sp_puz_set((*g).crate_tiles, nx, ny, 0);
+            sp_puz_set((*g).crate_tiles, cx2, cy2, 1);
+            pushed = 1;
+        }
+
+        if ((*g).move_cursor < (*g).move_cap) {
+            let mp: *SpPuzzleMove = (((*g).moves as i64) + (((*g).move_cursor as i64) * (sizeof(SpPuzzleMove) as i64))) as *SpPuzzleMove;
+            (*mp).old_px = (*g).px; (*mp).old_py = (*g).py;
+            (*mp).new_px = nx; (*mp).new_py = ny;
+            (*mp).pushed_crate = pushed;
+            (*mp).crate_old_x = nx; (*mp).crate_old_y = ny;
+            (*mp).crate_new_x = cx2; (*mp).crate_new_y = cy2;
+            (*g).move_cursor = (*g).move_cursor + 1;
+            (*g).move_count = (*g).move_cursor;
+        }
+        (*g).px = nx;
+        (*g).py = ny;
+        (*g).turns_taken = (*g).turns_taken + 1;
+        sp_puzzle_check_solved(g);
+        return true;
+    }
+}
+
+fn sp_puzzle_undo(g: *SpPuzzleGame): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64) || (*g).move_cursor <= 0) { return false; }
+        (*g).move_cursor = (*g).move_cursor - 1;
+        let mp: *SpPuzzleMove = (((*g).moves as i64) + (((*g).move_cursor as i64) * (sizeof(SpPuzzleMove) as i64))) as *SpPuzzleMove;
+        if ((*mp).pushed_crate != 0) {
+            sp_puz_set((*g).crate_tiles, (*mp).crate_new_x, (*mp).crate_new_y, 0);
+            sp_puz_set((*g).crate_tiles, (*mp).crate_old_x, (*mp).crate_old_y, 1);
+        }
+        (*g).px = (*mp).old_px;
+        (*g).py = (*mp).old_py;
+        sp_puzzle_check_solved(g);
+        return true;
+    }
+}
+
+fn sp_puzzle_redo(g: *SpPuzzleGame): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64) || (*g).move_cursor >= (*g).move_count) { return false; }
+        let mp: *SpPuzzleMove = (((*g).moves as i64) + (((*g).move_cursor as i64) * (sizeof(SpPuzzleMove) as i64))) as *SpPuzzleMove;
+        (*g).move_cursor = (*g).move_cursor + 1;
+        if ((*mp).pushed_crate != 0) {
+            sp_puz_set((*g).crate_tiles, (*mp).crate_old_x, (*mp).crate_old_y, 0);
+            sp_puz_set((*g).crate_tiles, (*mp).crate_new_x, (*mp).crate_new_y, 1);
+        }
+        (*g).px = (*mp).new_px;
+        (*g).py = (*mp).new_py;
+        sp_puzzle_check_solved(g);
+        return true;
+    }
+}
+
+fn sp_puzzle_save_progress(g: *SpPuzzleGame, path: string, tmp_path: string): bool {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return false; }
+        mut doc: SpSaveDoc = sp_save_doc_create(8);
+        sp_save_set_i32(&doc, "level", (*g).level_idx);
+        sp_save_set_i32(&doc, "turns", (*g).turns_taken);
+        let ok: bool = sp_save_write_atomic(&doc, path, tmp_path);
+        sp_save_doc_destroy(doc);
+        return ok;
+    }
+}
+
+fn sp_puzzle_render(g: *SpPuzzleGame, backend: SpRenderBackend): void {
+    unsafe {
+        if ((g as i64) == (0 as i64)) { return; }
+        mut r: i32 = 0;
+        while (r < 8) {
+            mut c: i32 = 0;
+            while (c < 8) {
+                let t: i32 = sp_puz_get((*g).grid_tiles, c, r);
+                mut col: i32 = sp_color_to_u32(sp_color(45, 50, 62, 255));
+                if (t == puz_tile_wall()) { col = sp_color_to_u32(sp_color(95, 105, 125, 255)); }
+                else if (t == puz_tile_goal()) { col = sp_color_to_u32(sp_color(90, 200, 110, 255)); }
+                let q = sp_quad_cmd((c as f32) * (48.0 as f32) + (48.0 as f32), (r as f32) * (48.0 as f32) + (48.0 as f32), 46.0 as f32, 46.0 as f32, col, true);
+                backend.draw_quad(&q);
+                if (sp_puz_get((*g).crate_tiles, c, r) != 0) {
+                    let cq = sp_quad_cmd((c as f32) * (48.0 as f32) + (54.0 as f32), (r as f32) * (48.0 as f32) + (54.0 as f32), 34.0 as f32, 34.0 as f32, sp_color_to_u32(sp_color(210, 150, 60, 255)), true);
+                    backend.draw_quad(&cq);
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        let pq = sp_quad_cmd(((*g).px as f32) * (48.0 as f32) + (56.0 as f32), ((*g).py as f32) * (48.0 as f32) + (56.0 as f32), 30.0 as f32, 30.0 as f32, sp_color_to_u32(sp_color(70, 175, 255, 255)), true);
+        backend.draw_quad(&pq);
+        sp_ui_render((*g).ui, backend);
+
+        mut bot_t = SpRenderTextCmd { x: 24.0 as f32, y: 452.0 as f32, text: "[WASD/ARROWS] MOVE  [Z] UNDO  [Y] REDO  [R] RESET  [N] NEXT", color: sp_col_light_gray(), scale: 1, screen_space: true };
+        backend.draw_text(&bot_t);
+        if ((*g).solved) {
+            let win_bg = sp_quad_cmd(70.0 as f32, 195.0 as f32, 340.0 as f32, 76.0 as f32, sp_color_to_u32(sp_color(12, 40, 22, 240)), true);
+            backend.draw_quad(&win_bg);
+            mut wt = SpRenderTextCmd { x: 145.0 as f32, y: 214.0 as f32, text: "LEVEL CLEAR!", color: sp_col_yellow(), scale: 2, screen_space: true };
+            backend.draw_text(&wt);
+            mut nt = SpRenderTextCmd { x: 112.0 as f32, y: 244.0 as f32, text: "PRESS [N] FOR NEXT LEVEL OR [R] RESET", color: sp_col_white(), scale: 1, screen_space: true };
+            backend.draw_text(&nt);
+        }
+    }
+}

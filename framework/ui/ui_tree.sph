@@ -1,0 +1,425 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - UI Node Tree & Layout Solver
+// Generational SpUiId handles (1-based index, 0 = null), 9-point + stretch
+// anchors, HBox/VBox/Grid layout, padding/margins, DPI scaling, and tweens.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/easing.sph";
+import "../scene/events.sph";
+import "ui_theme.sph";
+
+struct SpUiId {
+    index: i32, // 1-based; 0 = null
+    generation: i32,
+}
+
+fn sp_ui_id_null(): SpUiId {
+    return SpUiId { index: 0, generation: 0 };
+}
+
+fn sp_ui_id_eq(a: SpUiId, b: SpUiId): bool {
+    return a.index == b.index && a.generation == b.generation;
+}
+
+struct SpUiNode {
+    used: bool,
+    index: i32,
+    generation: i32,
+    kind: i32,
+
+    parent: i32,
+    first_child: i32,
+    next_sibling: i32,
+    prev_sibling: i32,
+
+    anchor: i32,
+    align_x: i32,
+    align_y: i32,
+    x: f32, y: f32, w: f32, h: f32,
+    margin_l: f32, margin_r: f32, margin_t: f32, margin_b: f32,
+    pad_l: f32, pad_r: f32, pad_t: f32, pad_b: f32,
+    spacing: f32,
+    grid_cols: i32,
+    z_order: i32,
+    clip_children: bool,
+
+    // Computed layout coordinates (screen space)
+    calc_x: f32, calc_y: f32, calc_w: f32, calc_h: f32,
+    scroll_x: f32, scroll_y: f32, content_h: f32,
+
+    visible: bool,
+    enabled: bool,
+    focusable: bool,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    checked: bool,
+    expanded: bool,
+    handled_click: bool,
+
+    value: f32,
+    min_val: f32,
+    max_val: f32,
+    selected_idx: i32,
+    option_count: i32,
+
+    tex_id: i32,
+    src_x: i32, src_y: i32, src_w: i32, src_h: i32,
+    custom_bg: i32, // 0 = use theme
+
+    text_buf: *void,   // 128 bytes
+    text_len: i32,
+    cursor_pos: i32,
+    sel_start: i32,
+    sel_end: i32,
+    tooltip_buf: *void, // 128 bytes
+    tooltip_len: i32,
+
+    // Tween animation state
+    tween_alpha: f32,
+    tween_ox: f32,
+    tween_oy: f32,
+    tween_scale: f32,
+    tween_timer: f32,
+    tween_dur: f32,
+    tween_ease: i32,
+}
+
+struct SpUiContext {
+    cap: i32,
+    count: i32,
+    nodes: *SpUiNode,
+    root_idx: i32,
+    root_gen: i32,
+
+    virtual_w: f32,
+    virtual_h: f32,
+    screen_w: f32,
+    screen_h: f32,
+    dpi_scale: f32,
+
+    hovered_idx: i32,
+    hovered_gen: i32,
+    pressed_idx: i32,
+    pressed_gen: i32,
+    focused_idx: i32,
+    focused_gen: i32,
+    hover_time: f32,
+
+    theme: *SpUiStyle,
+    event_bus: *SpEventBus,
+    render_node_idx1: i32,
+}
+
+fn sp_ui_ctx_create(capacity: i32, virt_w: f32, virt_h: f32): *SpUiContext {
+    mut c: i32 = capacity; if (c < 32) { c = 64; }
+    let nsz: i64 = sizeof(SpUiNode) as i64;
+    unsafe {
+        let ctx: *SpUiContext = sph_alloc(sizeof(SpUiContext) as i64) as *SpUiContext;
+        memset(ctx as *void, 0, sizeof(SpUiContext) as i64);
+        let mem: *SpUiNode = sph_alloc((c as i64) * nsz) as *SpUiNode;
+        mut i: i32 = 0;
+        while (i < c) {
+            let np: *SpUiNode = ((mem as i64) + ((i as i64) * nsz)) as *SpUiNode;
+            memset(np as *void, 0, nsz);
+            (*np).index = i + 1;
+            (*np).generation = 1;
+            (*np).text_buf = sph_alloc(128 as i64);
+            (*np).tooltip_buf = sph_alloc(128 as i64);
+            memset((*np).text_buf, 0, 128 as i64);
+            memset((*np).tooltip_buf, 0, 128 as i64);
+            (*np).tween_alpha = 1.0 as f32;
+            (*np).tween_scale = 1.0 as f32;
+            i = i + 1;
+        }
+
+        // Slot 0 = root canvas
+        let root: *SpUiNode = mem;
+        (*root).used = true;
+        (*root).kind = sp_ui_panel();
+        (*root).anchor = sp_anchor_stretch();
+        (*root).w = virt_w;
+        (*root).h = virt_h;
+        (*root).calc_w = virt_w;
+        (*root).calc_h = virt_h;
+        (*root).visible = true;
+        (*root).enabled = true;
+
+        (*ctx).cap = c;
+        (*ctx).count = 1;
+        (*ctx).nodes = mem;
+        (*ctx).root_idx = 1;
+        (*ctx).root_gen = 1;
+        (*ctx).virtual_w = virt_w;
+        (*ctx).virtual_h = virt_h;
+        (*ctx).screen_w = virt_w;
+        (*ctx).screen_h = virt_h;
+        (*ctx).dpi_scale = 1.0 as f32;
+        (*ctx).hover_time = 0.0 as f32;
+        let th_ptr: *SpUiStyle = sph_alloc(sizeof(SpUiStyle) as i64) as *SpUiStyle;
+        sp_ui_fill_theme_dark(th_ptr);
+        (*ctx).theme = th_ptr;
+        (*ctx).event_bus = 0 as *SpEventBus;
+        (*ctx).render_node_idx1 = 0;
+        return ctx;
+    }
+}
+
+fn sp_ui_root_id(ctx: *SpUiContext): SpUiId {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return sp_ui_id_null(); }
+        return SpUiId { index: (*ctx).root_idx, generation: (*ctx).root_gen };
+    }
+}
+
+fn sp_ui_ctx_destroy(ctx: *SpUiContext): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return; }
+        if (((*ctx).nodes as i64) != (0 as i64)) {
+            let nsz: i64 = sizeof(SpUiNode) as i64;
+            mut i: i32 = 0;
+            while (i < (*ctx).cap) {
+                let np: *SpUiNode = (((*ctx).nodes as i64) + ((i as i64) * nsz)) as *SpUiNode;
+                if (((*np).text_buf as i64) != (0 as i64)) { sph_free((*np).text_buf); (*np).text_buf = 0 as *void; }
+                if (((*np).tooltip_buf as i64) != (0 as i64)) { sph_free((*np).tooltip_buf); (*np).tooltip_buf = 0 as *void; }
+                i = i + 1;
+            }
+            sph_free((*ctx).nodes as *void);
+            (*ctx).nodes = 0 as *SpUiNode;
+        }
+        if (((*ctx).theme as i64) != (0 as i64)) {
+            sph_free((*ctx).theme as *void);
+            (*ctx).theme = 0 as *SpUiStyle;
+        }
+        sph_free(ctx as *void);
+    }
+}
+
+fn sp_ui_get_node(ctx: *SpUiContext, id: SpUiId): *SpUiNode {
+    unsafe {
+        if ((ctx as i64) == (0 as i64) || id.index <= 0 || id.index > (*ctx).cap) {
+            return 0 as *SpUiNode;
+        }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        let np: *SpUiNode = (((*ctx).nodes as i64) + (((id.index - 1) as i64) * nsz)) as *SpUiNode;
+        if (!(*np).used || (*np).generation != id.generation) {
+            return 0 as *SpUiNode;
+        }
+        return np;
+    }
+}
+
+fn sp_ui_create_widget(ctx: *SpUiContext, kind: i32, parent_id: SpUiId): SpUiId {
+    unsafe {
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        mut i: i32 = 1;
+        while (i < (*ctx).cap) {
+            let np: *SpUiNode = (((*ctx).nodes as i64) + ((i as i64) * nsz)) as *SpUiNode;
+            if (!(*np).used) {
+                let tb: *void = (*np).text_buf;
+                let ttb: *void = (*np).tooltip_buf;
+                let gen: i32 = (*np).generation;
+                let idx1: i32 = (*np).index;
+                memset(np as *void, 0, nsz);
+                memset(tb, 0, 128 as i64);
+                memset(ttb, 0, 128 as i64);
+                (*np).used = true;
+                (*np).index = idx1;
+                (*np).generation = gen;
+                (*np).kind = kind;
+                (*np).text_buf = tb;
+                (*np).tooltip_buf = ttb;
+                (*np).visible = true;
+                (*np).enabled = true;
+                (*np).w = 120.0 as f32;
+                (*np).h = 32.0 as f32;
+                (*np).max_val = 1.0 as f32;
+                (*np).grid_cols = 2;
+                (*np).tween_alpha = 1.0 as f32;
+                (*np).tween_scale = 1.0 as f32;
+                if (kind == sp_ui_button() || kind == sp_ui_textinput() || kind == sp_ui_slider() || kind == sp_ui_checkbox() || kind == sp_ui_dropdown()) {
+                    (*np).focusable = true;
+                }
+                if (kind == sp_ui_scroll()) { (*np).clip_children = true; }
+
+                // Link to parent
+                mut p_idx: i32 = (*ctx).root_idx;
+                let pp: *SpUiNode = sp_ui_get_node(ctx, parent_id);
+                if ((pp as i64) != (0 as i64)) { p_idx = (*pp).index; }
+                let par: *SpUiNode = (((*ctx).nodes as i64) + (((p_idx - 1) as i64) * nsz)) as *SpUiNode;
+                (*np).parent = p_idx;
+                if ((*par).first_child == 0) {
+                    (*par).first_child = idx1;
+                } else {
+                    mut cur: i32 = (*par).first_child;
+                    mut guard: i32 = 0;
+                    while (guard < (*ctx).cap) {
+                        let cp: *SpUiNode = (((*ctx).nodes as i64) + (((cur - 1) as i64) * nsz)) as *SpUiNode;
+                        if ((*cp).next_sibling == 0) {
+                            (*cp).next_sibling = idx1;
+                            (*np).prev_sibling = cur;
+                            break;
+                        }
+                        cur = (*cp).next_sibling;
+                        guard = guard + 1;
+                    }
+                }
+                (*ctx).count = (*ctx).count + 1;
+                return SpUiId { index: idx1, generation: gen };
+            }
+            i = i + 1;
+        }
+        return sp_ui_id_null();
+    }
+}
+
+fn sp_ui_set_text(ctx: *SpUiContext, id: SpUiId, text: string): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64)) { return; }
+        let n: i64 = sph_string_len(text);
+        mut w: i32 = 0;
+        mut i: i64 = 0 as i64;
+        while (i < n && w < 126) {
+            sp_byte_set((*np).text_buf, w as i64, sph_string_char_at(text, i));
+            w = w + 1;
+            i = i + (1 as i64);
+        }
+        sp_byte_set((*np).text_buf, w as i64, 0);
+        (*np).text_len = w;
+        (*np).cursor_pos = w;
+    }
+}
+
+fn sp_ui_set_tooltip(ctx: *SpUiContext, id: SpUiId, text: string): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64)) { return; }
+        let n: i64 = sph_string_len(text);
+        mut w: i32 = 0;
+        mut i: i64 = 0 as i64;
+        while (i < n && w < 126) {
+            sp_byte_set((*np).tooltip_buf, w as i64, sph_string_char_at(text, i));
+            w = w + 1;
+            i = i + (1 as i64);
+        }
+        sp_byte_set((*np).tooltip_buf, w as i64, 0);
+        (*np).tooltip_len = w;
+    }
+}
+
+fn sp_ui_set_screen_size(ctx: *SpUiContext, sw: f32, sh: f32): void {
+    unsafe {
+        (*ctx).screen_w = sp_max_f32(1.0 as f32, sw);
+        (*ctx).screen_h = sp_max_f32(1.0 as f32, sh);
+        let sx: f32 = (*ctx).screen_w / sp_max_f32(1.0 as f32, (*ctx).virtual_w);
+        let sy: f32 = (*ctx).screen_h / sp_max_f32(1.0 as f32, (*ctx).virtual_h);
+        (*ctx).dpi_scale = sp_min_f32(sx, sy);
+    }
+}
+
+// Top-down recursive layout solver (anchors, margins, padding, HBox/VBox/Grid)
+fn sp_ui_layout_node(ctx: *SpUiContext, node_idx1: i32, depth: i32): void {
+    if (node_idx1 <= 0 || depth > 16) { return; }
+    unsafe {
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        let np: *SpUiNode = (((*ctx).nodes as i64) + (((node_idx1 - 1) as i64) * nsz)) as *SpUiNode;
+        if (!(*np).used || !(*np).visible) { return; }
+
+        let ix: f32 = (*np).calc_x + (*np).pad_l;
+        let iy: f32 = (*np).calc_y + (*np).pad_t - (*np).scroll_y;
+        let iw: f32 = sp_max_f32(0.0 as f32, (*np).calc_w - (*np).pad_l - (*np).pad_r);
+        let ih: f32 = sp_max_f32(0.0 as f32, (*np).calc_h - (*np).pad_t - (*np).pad_b);
+
+        mut cursor_x: f32 = ix;
+        mut cursor_y: f32 = iy;
+        mut grid_col: i32 = 0;
+        mut row_max_h: f32 = 0.0 as f32;
+        mut total_content_h: f32 = 0.0 as f32;
+
+        mut child_idx: i32 = (*np).first_child;
+        while (child_idx > 0) {
+            let cp: *SpUiNode = (((*ctx).nodes as i64) + (((child_idx - 1) as i64) * nsz)) as *SpUiNode;
+            if ((*cp).used && (*cp).visible) {
+                let cw: f32 = (*cp).w * (*ctx).dpi_scale;
+                let ch: f32 = (*cp).h * (*ctx).dpi_scale;
+                let cx_off: f32 = (*cp).x * (*ctx).dpi_scale;
+                let cy_off: f32 = (*cp).y * (*ctx).dpi_scale;
+
+                if ((*np).kind == sp_ui_hbox()) {
+                    (*cp).calc_x = cursor_x + (*cp).margin_l;
+                    (*cp).calc_y = iy + (*cp).margin_t;
+                    (*cp).calc_w = cw;
+                    (*cp).calc_h = ch;
+                    cursor_x = (*cp).calc_x + cw + (*cp).margin_r + (*np).spacing;
+                } else if ((*np).kind == sp_ui_vbox()) {
+                    (*cp).calc_x = ix + (*cp).margin_l;
+                    (*cp).calc_y = cursor_y + (*cp).margin_t;
+                    (*cp).calc_w = cw;
+                    (*cp).calc_h = ch;
+                    cursor_y = (*cp).calc_y + ch + (*cp).margin_b + (*np).spacing;
+                    total_content_h = total_content_h + ch + (*cp).margin_t + (*cp).margin_b + (*np).spacing;
+                } else if ((*np).kind == sp_ui_grid()) {
+                    let cols: i32 = sp_max_i32(1, (*np).grid_cols);
+                    let cell_w: f32 = (iw - ((cols - 1) as f32) * (*np).spacing) / (cols as f32);
+                    (*cp).calc_x = ix + (grid_col as f32) * (cell_w + (*np).spacing) + (*cp).margin_l;
+                    (*cp).calc_y = cursor_y + (*cp).margin_t;
+                    (*cp).calc_w = sp_max_f32(0.0 as f32, cell_w - (*cp).margin_l - (*cp).margin_r);
+                    (*cp).calc_h = ch;
+                    if (ch > row_max_h) { row_max_h = ch; }
+                    grid_col = grid_col + 1;
+                    if (grid_col >= cols) {
+                        grid_col = 0;
+                        cursor_y = cursor_y + row_max_h + (*np).spacing;
+                        row_max_h = 0.0 as f32;
+                    }
+                } else {
+                    // Anchor-based positioning
+                    let anc: i32 = (*cp).anchor;
+                    if (anc == sp_anchor_stretch()) {
+                        (*cp).calc_x = ix + (*cp).margin_l;
+                        (*cp).calc_y = iy + (*cp).margin_t;
+                        (*cp).calc_w = sp_max_f32(0.0 as f32, iw - (*cp).margin_l - (*cp).margin_r);
+                        (*cp).calc_h = sp_max_f32(0.0 as f32, ih - (*cp).margin_t - (*cp).margin_b);
+                    } else {
+                        let col_a: i32 = anc % 3;
+                        let row_a: i32 = anc / 3;
+                        mut ax: f32 = ix;
+                        if (col_a == 1) { ax = ix + (iw - cw) * (0.5 as f32); }
+                        else if (col_a == 2) { ax = ix + iw - cw; }
+                        mut ay: f32 = iy;
+                        if (row_a == 1) { ay = iy + (ih - ch) * (0.5 as f32); }
+                        else if (row_a == 2) { ay = iy + ih - ch; }
+
+                        (*cp).calc_x = ax + cx_off + (*cp).margin_l;
+                        (*cp).calc_y = ay + cy_off + (*cp).margin_t;
+                        (*cp).calc_w = cw;
+                        (*cp).calc_h = ch;
+                    }
+                    let bot: f32 = ((*cp).calc_y - iy) + (*cp).calc_h;
+                    if (bot > total_content_h) { total_content_h = bot; }
+                }
+                sp_ui_layout_node(ctx, child_idx, depth + 1);
+            }
+            child_idx = (*cp).next_sibling;
+        }
+        (*np).content_h = total_content_h;
+    }
+}
+
+fn sp_ui_layout_solve(ctx: *SpUiContext): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return; }
+        let root: *SpUiNode = (*ctx).nodes;
+        (*root).calc_x = 0.0 as f32;
+        (*root).calc_y = 0.0 as f32;
+        (*root).calc_w = (*ctx).screen_w;
+        (*root).calc_h = (*ctx).screen_h;
+        sp_ui_layout_node(ctx, 1, 0);
+    }
+}
+

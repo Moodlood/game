@@ -1,0 +1,76 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Public Framework Umbrella (v1.0.0)
+// Games import this file (or individual modules) without modifying framework/.
+// ============================================================================
+
+import "core/runtime_ffi.sph";
+import "core/error.sph";
+import "core/fmt.sph";
+import "core/log.sph";
+import "core/config.sph";
+import "core/engine.sph";
+import "core/mem.sph";
+import "core/jobs.sph";
+import "core/profiler.sph";
+import "core/crash.sph";
+import "math/math.sph";
+import "platform/win32_ffi.sph";
+import "platform/time.sph";
+import "platform/window.sph";
+import "platform/input_raw.sph";
+import "gfx/canvas.sph";
+import "gfx/texture.sph";
+import "gfx/gl_context.sph";
+import "gfx/camera.sph";
+import "gfx/texture_manager.sph";
+import "gfx/shader.sph";
+import "gfx/backend.sph";
+import "gfx/sprite_batch.sph";
+import "gfx/canvas_backend.sph";
+import "gfx/gl_backend.sph";
+import "gfx/renderer.sph";
+import "gfx/lighting.sph";
+import "gfx/post_fx.sph";
+import "physics/aabb.sph";
+import "physics/spatial_grid.sph";
+import "physics/body.sph";
+import "physics/shapes.sph";
+import "physics/spatial_hash.sph";
+import "physics/narrowphase.sph";
+import "physics/world.sph";
+import "physics/joints.sph";
+import "physics/queries.sph";
+import "fx/particle.sph";
+import "world/tile_grid.sph";
+import "anim/sprite_anim.sph";
+import "anim/anim_state_machine.sph";
+import "anim/skeleton2d.sph";
+import "audio/audio_legacy.sph";
+import "audio/mixer.sph";
+import "input/gamepad.sph";
+import "input/input_system.sph";
+import "scene/object.sph";
+import "scene/ecs.sph";
+import "scene/transform_system.sph";
+import "scene/events.sph";
+import "scene/scene_manager.sph";
+import "scene/scene_io.sph";
+import "assets/binary.sph";
+import "assets/image_decoders.sph";
+import "assets/audio_decoder.sph";
+import "assets/font_asset.sph";
+import "assets/data_assets.sph";
+import "assets/asset_manager.sph";
+import "gameplay/particles.sph";
+import "gameplay/tilemap.sph";
+import "gameplay/prefab.sph";
+import "gameplay/ai.sph";
+import "gameplay/nav.sph";
+import "gameplay/save.sph";
+import "ui/ui_theme.sph";
+import "ui/ui_tree.sph";
+import "ui/ui_input.sph";
+import "ui/ui_render.sph";
+

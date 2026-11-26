@@ -1,0 +1,226 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Entity & Component Prefabs
+// Serialized entity+component templates with nested prefab children,
+// per-instance property overrides, and recursive SpObjectTable/SpEcsWorld
+// instantiation.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../assets/binary.sph";
+import "../scene/object.sph";
+import "../scene/ecs.sph";
+
+struct SpPrefabChildRef {
+    used: bool,
+    child_prefab_id: i32,
+    offset_x: f32,
+    offset_y: f32,
+}
+
+struct SpPrefabDef {
+    used: bool,
+    id: i32,
+    tag: i32,
+    layer: i32,
+
+    has_transform: bool,
+    local_x: f32,
+    local_y: f32,
+    local_rot: f32,
+    local_sx: f32,
+    local_sy: f32,
+
+    has_sprite: bool,
+    tex_id: i32,
+    src_w: i32,
+    src_h: i32,
+    color: i32,
+
+    has_rigidbody: bool,
+    rb_kind: i32,
+    mass: f32,
+
+    child_count: i32,
+    children: *SpPrefabChildRef, // [8]
+}
+
+struct SpPrefabOverride {
+    override_pos: bool,
+    x: f32,
+    y: f32,
+    override_color: bool,
+    color: i32,
+    override_tag: bool,
+    tag: i32,
+}
+
+struct SpPrefabRegistry {
+    cap: i32,
+    defs: *SpPrefabDef,
+}
+
+fn sp_prefab_override_none(): SpPrefabOverride {
+    return SpPrefabOverride {
+        override_pos: false, x: 0.0 as f32, y: 0.0 as f32,
+        override_color: false, color: -1,
+        override_tag: false, tag: 0,
+    };
+}
+
+fn sp_prefab_reg_create(capacity: i32): SpPrefabRegistry {
+    mut c: i32 = capacity; if (c < 16) { c = 16; }
+    let psz: i64 = sizeof(SpPrefabDef) as i64;
+    let csz: i64 = sizeof(SpPrefabChildRef) as i64;
+    unsafe {
+        let mem: *SpPrefabDef = sph_alloc((c as i64) * psz) as *SpPrefabDef;
+        mut i: i32 = 0;
+        while (i < c) {
+            let dp: *SpPrefabDef = ((mem as i64) + ((i as i64) * psz)) as *SpPrefabDef;
+            (*dp).used = false;
+            (*dp).id = i;
+            (*dp).tag = 0;
+            (*dp).layer = 0;
+            (*dp).has_transform = true;
+            (*dp).local_x = 0.0 as f32; (*dp).local_y = 0.0 as f32;
+            (*dp).local_rot = 0.0 as f32;
+            (*dp).local_sx = 1.0 as f32; (*dp).local_sy = 1.0 as f32;
+            (*dp).has_sprite = false;
+            (*dp).tex_id = 0; (*dp).src_w = 16; (*dp).src_h = 16; (*dp).color = -1;
+            (*dp).has_rigidbody = false;
+            (*dp).rb_kind = sp_body_dynamic(); (*dp).mass = 1.0 as f32;
+            (*dp).child_count = 0;
+            (*dp).children = sph_alloc((8 as i64) * csz) as *SpPrefabChildRef;
+            memset((*dp).children as *void, 0, (8 as i64) * csz);
+            i = i + 1;
+        }
+        return SpPrefabRegistry { cap: c, defs: mem };
+    }
+}
+
+fn sp_prefab_reg_destroy(&reg: SpPrefabRegistry): void {
+    unsafe {
+        if ((reg.defs as i64) != (0 as i64)) {
+            let psz: i64 = sizeof(SpPrefabDef) as i64;
+            mut i: i32 = 0;
+            while (i < reg.cap) {
+                let dp: *SpPrefabDef = ((reg.defs as i64) + ((i as i64) * psz)) as *SpPrefabDef;
+                if (((*dp).children as i64) != (0 as i64)) {
+                    sph_free((*dp).children as *void);
+                    (*dp).children = 0 as *SpPrefabChildRef;
+                }
+                i = i + 1;
+            }
+            sph_free(reg.defs as *void);
+            reg.defs = 0 as *SpPrefabDef;
+        }
+    }
+}
+
+fn sp_prefab_get(reg: *SpPrefabRegistry, id: i32): *SpPrefabDef {
+    unsafe {
+        if ((reg as i64) == (0 as i64) || id < 0 || id >= (*reg).cap) { return 0 as *SpPrefabDef; }
+        let dp: *SpPrefabDef = (((*reg).defs as i64) + ((id as i64) * (sizeof(SpPrefabDef) as i64))) as *SpPrefabDef;
+        if (!(*dp).used) { return 0 as *SpPrefabDef; }
+        return dp;
+    }
+}
+
+fn sp_prefab_define(reg: *SpPrefabRegistry, id: i32, tag: i32, layer: i32): *SpPrefabDef {
+    unsafe {
+        if (id < 0 || id >= (*reg).cap) { return 0 as *SpPrefabDef; }
+        let dp: *SpPrefabDef = (((*reg).defs as i64) + ((id as i64) * (sizeof(SpPrefabDef) as i64))) as *SpPrefabDef;
+        (*dp).used = true;
+        (*dp).tag = tag;
+        (*dp).layer = layer;
+        (*dp).has_transform = true;
+        (*dp).child_count = 0;
+        return dp;
+    }
+}
+
+fn sp_prefab_add_child(reg: *SpPrefabRegistry, parent_id: i32, child_id: i32, ox: f32, oy: f32): bool {
+    let dp: *SpPrefabDef = sp_prefab_get(reg, parent_id);
+    unsafe {
+        if ((dp as i64) == (0 as i64) || parent_id == child_id || (*dp).child_count >= 8) { return false; }
+        let cp: *SpPrefabChildRef = (((*dp).children as i64) + (((*dp).child_count as i64) * (sizeof(SpPrefabChildRef) as i64))) as *SpPrefabChildRef;
+        (*cp).used = true;
+        (*cp).child_prefab_id = child_id;
+        (*cp).offset_x = ox;
+        (*cp).offset_y = oy;
+        (*dp).child_count = (*dp).child_count + 1;
+        return true;
+    }
+}
+
+struct SpPrefabInstArgs {
+    reg: *SpPrefabRegistry,
+    ecs: *SpEcsWorld,
+    ov: *SpPrefabOverride,
+}
+
+fn sp_prefab_inst_rec(args: *SpPrefabInstArgs, id: i32, parent_eid: SpEntityId, depth: i32): SpEntityId {
+    if (depth > 8) { return sp_entity_null(); }
+    unsafe {
+        let reg: *SpPrefabRegistry = (*args).reg;
+        let ov: *SpPrefabOverride = (*args).ov;
+        let dp: *SpPrefabDef = sp_prefab_get(reg, id);
+        if ((dp as i64) == (0 as i64)) { return sp_entity_null(); }
+        mut e_tag: i32 = (*dp).tag;
+        if ((ov as i64) != (0 as i64) && (*ov).override_tag) { e_tag = (*ov).tag; }
+        let eid: SpEntityId = sp_ecs_create_entity(*(*args).ecs, "prefab");
+        if (!sp_ecs_is_alive(*(*args).ecs, eid)) { return sp_entity_null(); }
+        sp_obj_set_tag((*(*args).ecs).objects, eid, e_tag);
+        sp_obj_set_layer((*(*args).ecs).objects, eid, (*dp).layer);
+        if (sp_ecs_is_alive(*(*args).ecs, parent_eid)) {
+            sp_obj_set_parent((*(*args).ecs).objects, eid, parent_eid);
+        }
+
+        if ((*dp).has_transform) {
+            mut tr: SpTransformComp = sp_transform_comp_default();
+            tr.local_x = (*dp).local_x;
+            tr.local_y = (*dp).local_y;
+            tr.local_rot = (*dp).local_rot;
+            tr.local_sx = (*dp).local_sx;
+            tr.local_sy = (*dp).local_sy;
+            if ((ov as i64) != (0 as i64) && (*ov).override_pos) {
+                tr.local_x = (*ov).x;
+                tr.local_y = (*ov).y;
+            }
+            sp_ecs_add_transform(*(*args).ecs, eid, tr);
+        }
+        if ((*dp).has_sprite) {
+            mut sp: SpSpriteComp = sp_sprite_comp_default((*dp).tex_id, SpRecti { x: 0, y: 0, w: (*dp).src_w, h: (*dp).src_h });
+            sp.layer = (*dp).layer;
+            sp.color = (*dp).color;
+            if ((ov as i64) != (0 as i64) && (*ov).override_color) { sp.color = (*ov).color; }
+            sp_ecs_add_sprite(*(*args).ecs, eid, sp);
+        }
+        if ((*dp).has_rigidbody) {
+            let rb: SpRigidBodyComp = sp_rigidbody_comp_default((*dp).rb_kind, (*dp).mass);
+            sp_ecs_add_rigidbody(*(*args).ecs, eid, rb);
+        }
+
+        // Instantiate nested child prefabs
+        mut c: i32 = 0;
+        while (c < (*dp).child_count) {
+            let cr: *SpPrefabChildRef = (((*dp).children as i64) + ((c as i64) * (sizeof(SpPrefabChildRef) as i64))) as *SpPrefabChildRef;
+            if ((*cr).used) {
+                mut cov: SpPrefabOverride = sp_prefab_override_none();
+                cov.override_pos = true;
+                cov.x = (*cr).offset_x;
+                cov.y = (*cr).offset_y;
+                mut cargs = SpPrefabInstArgs { reg: reg, ecs: (*args).ecs, ov: &cov };
+                sp_prefab_inst_rec(&cargs, (*cr).child_prefab_id, eid, depth + 1);
+            }
+            c = c + 1;
+        }
+        return eid;
+    }
+}
+
+fn sp_prefab_instantiate(reg: *SpPrefabRegistry, &ecs: SpEcsWorld, id: i32, ov: *SpPrefabOverride): SpEntityId {
+    mut args = SpPrefabInstArgs { reg: reg, ecs: &ecs, ov: ov };
+    return sp_prefab_inst_rec(&args, id, sp_entity_null(), 0);
+}

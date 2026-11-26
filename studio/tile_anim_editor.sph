@@ -1,0 +1,85 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Integrated Tilemap & Animation Editors (v0.6.0)
+// Multi-layer tilemap brushes, auto-tiling, collision overlay, Ctrl+Z/Ctrl+Y
+// undo/redo, and timeline frame/event editor for SpAnimController.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+import "../framework/math/geom.sph";
+import "../framework/gameplay/tilemap.sph";
+import "../framework/anim/anim_state_machine.sph";
+import "undo_redo.sph";
+
+struct SpStudioTileEditor {
+    active_layer: i32,
+    brush_tile: i32,
+    show_collision: bool,
+    autotile_enabled: bool,
+}
+
+fn sp_studio_tile_ed_default(): SpStudioTileEditor {
+    return SpStudioTileEditor {
+        active_layer: sp_tmap_layer_bg(),
+        brush_tile: 1,
+        show_collision: true,
+        autotile_enabled: false,
+    };
+}
+
+fn sp_studio_tile_paint(ed: *SpStudioTileEditor, tm: *SpTilemap, cmds: *SpStudioCmdStack, col: i32, row: i32): bool {
+    unsafe {
+        if ((ed as i64) == (0 as i64) || (tm as i64) == (0 as i64)) { return false; }
+        let layer: i32 = (*ed).active_layer;
+        let old_t: i32 = sp_tilemap_get(tm, layer, col, row);
+        let new_t: i32 = (*ed).brush_tile;
+        if (old_t == new_t) { return false; }
+        sp_tilemap_set(tm, layer, col, row, new_t);
+        if ((cmds as i64) != (0 as i64)) {
+            sp_cmd_push_tile(cmds, layer, col, row, old_t, new_t);
+        }
+        return true;
+    }
+}
+
+struct SpStudioAnimEditor {
+    selected_clip: i32,
+    selected_frame: i32,
+    playing: bool,
+    scrub_time: f32,
+}
+
+fn sp_studio_anim_ed_default(): SpStudioAnimEditor {
+    return SpStudioAnimEditor {
+        selected_clip: 0,
+        selected_frame: 0,
+        playing: false,
+        scrub_time: 0.0 as f32,
+    };
+}
+
+fn sp_studio_anim_add_frame(ae: *SpStudioAnimEditor, ctrl: *SpAnimController, x: i32, y: i32, w: i32, h: i32, dur: f32): bool {
+    unsafe {
+        if ((ae as i64) == (0 as i64) || (ctrl as i64) == (0 as i64)) { return false; }
+        return sp_anim_ctrl_add_frame(ctrl, (*ae).selected_clip, SpRecti { x: x, y: y, w: w, h: h }, dur);
+    }
+}
+
+fn sp_studio_anim_set_event(ae: *SpStudioAnimEditor, ctrl: *SpAnimController, frame_idx: i32, ev_id: i32): void {
+    unsafe {
+        if ((ae as i64) == (0 as i64) || (ctrl as i64) == (0 as i64)) { return; }
+        sp_anim_ctrl_set_frame_event(ctrl, (*ae).selected_clip, frame_idx, ev_id);
+    }
+}
+
+fn sp_studio_anim_scrub(ae: *SpStudioAnimEditor, ctrl: *SpAnimController, dt: f32): void {
+    unsafe {
+        if ((ae as i64) == (0 as i64) || (ctrl as i64) == (0 as i64)) { return; }
+        if ((*ae).playing) {
+            (*ae).scrub_time = (*ae).scrub_time + dt;
+            sp_anim_ctrl_update(ctrl, dt);
+        }
+    }
+}
+

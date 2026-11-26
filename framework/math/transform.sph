@@ -1,0 +1,141 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - 2D Affine Matrix & Transform Types
+// Uses explicit scalar fields (m00..m22) for reliable ABI pass/return by value.
+// ============================================================================
+
+import "scalar.sph";
+import "vec.sph";
+
+// Row-major 3x3 2D affine transformation matrix:
+// [ m00  m01  m02 ]   [ sx*cos  -sy*sin  tx ]
+// [ m10  m11  m12 ] = [ sx*sin   sy*cos  ty ]
+// [ m20  m21  m22 ]   [   0        0      1 ]
+struct SpMat3 {
+    m00: f32, m01: f32, m02: f32,
+    m10: f32, m11: f32, m12: f32,
+    m20: f32, m21: f32, m22: f32,
+}
+
+struct SpTransform2D {
+    position: SpVec2,
+    rotation: f32,
+    scale: SpVec2,
+}
+
+fn sp_transform_identity(): SpTransform2D {
+    return SpTransform2D {
+        position: sp_vec2_zero(),
+        rotation: 0.0 as f32,
+        scale: sp_vec2_one(),
+    };
+}
+
+fn sp_transform_make(x: f32, y: f32, rot: f32, sx: f32, sy: f32): SpTransform2D {
+    return SpTransform2D {
+        position: sp_vec2(x, y),
+        rotation: rot,
+        scale: sp_vec2(sx, sy),
+    };
+}
+
+fn sp_mat3_identity(): SpMat3 {
+    return SpMat3 {
+        m00: 1.0 as f32, m01: 0.0 as f32, m02: 0.0 as f32,
+        m10: 0.0 as f32, m11: 1.0 as f32, m12: 0.0 as f32,
+        m20: 0.0 as f32, m21: 0.0 as f32, m22: 1.0 as f32,
+    };
+}
+
+fn sp_mat3_translation(tx: f32, ty: f32): SpMat3 {
+    return SpMat3 {
+        m00: 1.0 as f32, m01: 0.0 as f32, m02: tx,
+        m10: 0.0 as f32, m11: 1.0 as f32, m12: ty,
+        m20: 0.0 as f32, m21: 0.0 as f32, m22: 1.0 as f32,
+    };
+}
+
+fn sp_mat3_rotation(rad: f32): SpMat3 {
+    let c: f32 = sp_cos(rad);
+    let s: f32 = sp_sin(rad);
+    return SpMat3 {
+        m00: c,          m01: -s,         m02: 0.0 as f32,
+        m10: s,          m11: c,          m12: 0.0 as f32,
+        m20: 0.0 as f32, m21: 0.0 as f32, m22: 1.0 as f32,
+    };
+}
+
+fn sp_mat3_scale(sx: f32, sy: f32): SpMat3 {
+    return SpMat3 {
+        m00: sx,         m01: 0.0 as f32, m02: 0.0 as f32,
+        m10: 0.0 as f32, m11: sy,         m12: 0.0 as f32,
+        m20: 0.0 as f32, m21: 0.0 as f32, m22: 1.0 as f32,
+    };
+}
+
+fn sp_mat3_from_trs(pos: SpVec2, rot_rad: f32, scale: SpVec2): SpMat3 {
+    let c: f32 = sp_cos(rot_rad);
+    let s: f32 = sp_sin(rot_rad);
+    return SpMat3 {
+        m00: c * scale.x, m01: -s * scale.y, m02: pos.x,
+        m10: s * scale.x, m11: c * scale.y,  m12: pos.y,
+        m20: 0.0 as f32,  m21: 0.0 as f32,   m22: 1.0 as f32,
+    };
+}
+
+fn sp_mat3_from_transform(t: SpTransform2D): SpMat3 {
+    return sp_mat3_from_trs(t.position, t.rotation, t.scale);
+}
+
+fn sp_mat3_mul(a: SpMat3, b: SpMat3): SpMat3 {
+    return SpMat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    };
+}
+
+fn sp_mat3_transform_point(mat: SpMat3, pt: SpVec2): SpVec2 {
+    return SpVec2 {
+        x: mat.m00 * pt.x + mat.m01 * pt.y + mat.m02,
+        y: mat.m10 * pt.x + mat.m11 * pt.y + mat.m12,
+    };
+}
+
+fn sp_mat3_transform_vec(mat: SpMat3, v: SpVec2): SpVec2 {
+    return SpVec2 {
+        x: mat.m00 * v.x + mat.m01 * v.y,
+        y: mat.m10 * v.x + mat.m11 * v.y,
+    };
+}
+
+fn sp_mat3_inverse(mat: SpMat3): SpMat3 {
+    let b01: f32 = mat.m22 * mat.m11 - mat.m12 * mat.m21;
+    let b11: f32 = -mat.m22 * mat.m10 + mat.m12 * mat.m20;
+    let b21: f32 = mat.m21 * mat.m10 - mat.m11 * mat.m20;
+
+    let det: f32 = mat.m00 * b01 + mat.m01 * b11 + mat.m02 * b21;
+    if (sp_abs_f32(det) < sp_epsilon()) {
+        return sp_mat3_identity();
+    }
+    let inv_det: f32 = (1.0 as f32) / det;
+
+    return SpMat3 {
+        m00: b01 * inv_det,
+        m01: (-mat.m22 * mat.m01 + mat.m02 * mat.m21) * inv_det,
+        m02: (mat.m12 * mat.m01 - mat.m02 * mat.m11) * inv_det,
+        m10: b11 * inv_det,
+        m11: (mat.m22 * mat.m00 - mat.m02 * mat.m20) * inv_det,
+        m12: (-mat.m12 * mat.m00 + mat.m02 * mat.m10) * inv_det,
+        m20: b21 * inv_det,
+        m21: (-mat.m21 * mat.m00 + mat.m01 * mat.m20) * inv_det,
+        m22: (mat.m11 * mat.m00 - mat.m01 * mat.m10) * inv_det,
+    };
+}

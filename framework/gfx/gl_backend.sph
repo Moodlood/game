@@ -1,0 +1,563 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Hardware OpenGL SpRenderBackend
+// State lives in heap-allocated SpGLBackendState so SpGLBackend works cleanly
+// across SpRenderBackend interface dispatch and SpRenderAuto delegation.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/geom.sph";
+import "../math/color.sph";
+import "canvas.sph";
+import "texture_manager.sph";
+import "gl_context.sph";
+import "camera.sph";
+import "backend.sph";
+
+struct SpGLBackendState {
+    gl: *SpGLContext,
+    tex_mgr: *SpTextureManager,
+    cam: *SpCamera2D,
+    vp_x: i32,
+    vp_y: i32,
+    vp_w: i32,
+    vp_h: i32,
+
+    draw_calls: i32,
+    batch_flushes: i32,
+    sprites_submitted: i32,
+    quads_submitted: i32,
+    lines_submitted: i32,
+    circles_submitted: i32,
+    culled_sprites: i32,
+
+    batch_cap_quads: i32,
+    quad_count: i32,
+    positions: *f32,
+    uvs: *f32,
+    colors: *i32,
+
+    active_tex_id: i32,
+    active_gl_tex: i32,
+    active_blend: i32,
+    textured_mode: bool,
+    font_tex_id: i32,
+}
+
+fn sp_gl_state_create(gl: *SpGLContext, tex_mgr: *SpTextureManager, w: i32, h: i32): *SpGLBackendState {
+    unsafe {
+        let st: *SpGLBackendState = sph_alloc(sizeof(SpGLBackendState) as i64) as *SpGLBackendState;
+        let cp: *SpCamera2D = sph_alloc(sizeof(SpCamera2D) as i64) as *SpCamera2D;
+        let def_cam: SpCamera2D = sp_camera_create(0, 0, w, h);
+        memcpy(cp as *void, (&def_cam) as *void, sizeof(SpCamera2D) as i64);
+
+        let cap: i32 = 4096;
+        let verts: i64 = (cap as i64) * (4 as i64);
+        (*st).gl = gl;
+        (*st).tex_mgr = tex_mgr;
+        (*st).cam = cp;
+        (*st).vp_x = 0;
+        (*st).vp_y = 0;
+        (*st).vp_w = w;
+        (*st).vp_h = h;
+        (*st).draw_calls = 0;
+        (*st).batch_flushes = 0;
+        (*st).sprites_submitted = 0;
+        (*st).quads_submitted = 0;
+        (*st).lines_submitted = 0;
+        (*st).circles_submitted = 0;
+        (*st).culled_sprites = 0;
+        (*st).batch_cap_quads = cap;
+        (*st).quad_count = 0;
+        (*st).positions = sph_alloc(verts * (8 as i64)) as *f32;
+        (*st).uvs = sph_alloc(verts * (8 as i64)) as *f32;
+        (*st).colors = sph_alloc(verts * (4 as i64)) as *i32;
+        (*st).active_tex_id = -1;
+        (*st).active_gl_tex = 0;
+        (*st).active_blend = -1;
+        (*st).textured_mode = false;
+        (*st).font_tex_id = -1;
+        return st;
+    }
+}
+
+fn sp_gl_state_destroy(st: *SpGLBackendState): void {
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        if (((*st).positions as i64) != (0 as i64)) { sph_free((*st).positions as *void); (*st).positions = 0 as *f32; }
+        if (((*st).uvs as i64) != (0 as i64)) { sph_free((*st).uvs as *void); (*st).uvs = 0 as *f32; }
+        if (((*st).colors as i64) != (0 as i64)) { sph_free((*st).colors as *void); (*st).colors = 0 as *i32; }
+        if (((*st).cam as i64) != (0 as i64)) { sph_free((*st).cam as *void); (*st).cam = 0 as *SpCamera2D; }
+        sph_free(st as *void);
+    }
+}
+
+fn sp_gl_state_is_active(st: *SpGLBackendState): bool {
+    unsafe {
+        if ((st as i64) == (0 as i64) || ((*st).gl as i64) == (0 as i64)) { return false; }
+        return (*(*st).gl).is_active;
+    }
+}
+
+fn sp_gl_state_read_cam(st: *SpGLBackendState): SpCamera2D {
+    mut out: SpCamera2D = sp_camera_create(0, 0, 1, 1);
+    unsafe {
+        if ((st as i64) != (0 as i64) && (((*st).cam as i64) != (0 as i64))) {
+            sp_camera_copy_ptr(out, (*st).cam);
+        }
+    }
+    return out;
+}
+
+fn sp_gl_state_apply_blend(st: *SpGLBackendState, blend_mode: i32): void {
+    if (!sp_gl_state_is_active(st)) { return; }
+    if (blend_mode == sp_blend_opaque()) {
+        glDisable(3042);
+    } else if (blend_mode == sp_blend_additive()) {
+        glEnable(3042);
+        glBlendFunc(770, 1);
+    } else {
+        glEnable(3042);
+        glBlendFunc(770, 771);
+    }
+}
+
+fn sp_gl_state_begin_frame(st: *SpGLBackendState, clear_color: i32): void {
+    unsafe {
+        if ((st as i64) == (0 as i64)) { return; }
+        (*st).draw_calls = 0;
+        (*st).batch_flushes = 0;
+        (*st).sprites_submitted = 0;
+        (*st).quads_submitted = 0;
+        (*st).lines_submitted = 0;
+        (*st).circles_submitted = 0;
+        (*st).culled_sprites = 0;
+        (*st).quad_count = 0;
+        (*st).active_tex_id = -1;
+        (*st).active_gl_tex = 0;
+        (*st).active_blend = -1;
+        (*st).textured_mode = false;
+
+        if (sp_gl_state_is_active(st)) {
+            sph_gl_make_current((*(*st).gl).hwnd, (*(*st).gl).context);
+            let c: SpColor = sp_u32_to_color(clear_color);
+            let inv: f32 = (1.0 as f32) / (255.0 as f32);
+            glClearColor((c.r as f32) * inv, (c.g as f32) * inv, (c.b as f32) * inv, (c.a as f32) * inv);
+            glClear(16384);
+        }
+    }
+}
+
+fn sp_gl_state_flush(st: *SpGLBackendState): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (*st).quad_count <= 0) { return; }
+        (*st).batch_flushes = (*st).batch_flushes + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+
+        if (sp_gl_state_is_active(st)) {
+            sp_gl_state_apply_blend(st, (*st).active_blend);
+            if ((*st).textured_mode && (*st).active_gl_tex > 0) {
+                glEnable(3553);
+                glBindTexture(3553, (*st).active_gl_tex);
+                glEnableClientState(32888);
+                glTexCoordPointer(2, 5126, 0, (*st).uvs as *void);
+            } else {
+                glDisable(3553);
+                glDisableClientState(32888);
+            }
+
+            glEnableClientState(32884);
+            glEnableClientState(32886);
+            glVertexPointer(2, 5126, 0, (*st).positions as *void);
+            glColorPointer(4, 5121, 0, (*st).colors as *void);
+            glDrawArrays(7, 0, (*st).quad_count * 4);
+            glDisableClientState(32886);
+            glDisableClientState(32884);
+            glDisableClientState(32888);
+            glDisable(3553);
+        }
+        (*st).quad_count = 0;
+    }
+}
+
+fn sp_gl_state_end_frame(st: *SpGLBackendState): void {
+    sp_gl_state_flush(st);
+    unsafe {
+        if (sp_gl_state_is_active(st)) {
+            glDisable(3089);
+            sph_gl_swap_buffers((*(*st).gl).hwnd);
+        }
+    }
+}
+
+fn sp_gl_state_set_viewport(st: *SpGLBackendState, rect: *SpRecti): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (rect as i64) == (0 as i64)) { return; }
+        sp_gl_state_flush(st);
+        (*st).vp_x = (*rect).x;
+        (*st).vp_y = (*rect).y;
+        (*st).vp_w = (*rect).w;
+        (*st).vp_h = (*rect).h;
+        if (((*st).cam as i64) != (0 as i64)) {
+            (*(*st).cam).viewport_x = (*rect).x;
+            (*(*st).cam).viewport_y = (*rect).y;
+            if ((*rect).w > 0) { (*(*st).cam).viewport_w = (*rect).w; }
+            if ((*rect).h > 0) { (*(*st).cam).viewport_h = (*rect).h; }
+        }
+        if (sp_gl_state_is_active(st)) {
+            let win_h: i32 = (*(*st).gl).height;
+            let sc_y: i32 = win_h - ((*rect).y + (*rect).h);
+            glEnable(3089);
+            glScissor((*rect).x, sc_y, (*rect).w, (*rect).h);
+        }
+    }
+}
+
+fn sp_gl_state_set_camera(st: *SpGLBackendState, cam: *SpCamera2D): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cam as i64) == (0 as i64)) { return; }
+        sp_gl_state_flush(st);
+        if (((*st).cam as i64) != (0 as i64)) {
+            memcpy((*st).cam as *void, cam as *void, sizeof(SpCamera2D) as i64);
+        }
+        (*st).vp_x = (*cam).viewport_x;
+        (*st).vp_y = (*cam).viewport_y;
+        (*st).vp_w = (*cam).viewport_w;
+        (*st).vp_h = (*cam).viewport_h;
+    }
+}
+
+fn sp_gl_state_push_quad(st: *SpGLBackendState,
+                         x0: f32, y0: f32, x1: f32, y1: f32,
+                         x2: f32, y2: f32, x3: f32, y3: f32,
+                         u0: f32, v0: f32, u1: f32, v1: f32,
+                         abgr: i32): void {
+    unsafe {
+        let q: i32 = (*st).quad_count;
+        let f_off: i64 = ((q * 8) as i64) * (4 as i64);
+        let c_off: i64 = ((q * 4) as i64) * (4 as i64);
+
+        let pb: i64 = ((*st).positions as i64) + f_off;
+        *((pb + (0 as i64)) as *f32)  = x0; *((pb + (4 as i64)) as *f32)  = y0;
+        *((pb + (8 as i64)) as *f32)  = x1; *((pb + (12 as i64)) as *f32) = y1;
+        *((pb + (16 as i64)) as *f32) = x2; *((pb + (20 as i64)) as *f32) = y2;
+        *((pb + (24 as i64)) as *f32) = x3; *((pb + (28 as i64)) as *f32) = y3;
+
+        let ub: i64 = ((*st).uvs as i64) + f_off;
+        *((ub + (0 as i64)) as *f32)  = u0; *((ub + (4 as i64)) as *f32)  = v0;
+        *((ub + (8 as i64)) as *f32)  = u1; *((ub + (12 as i64)) as *f32) = v0;
+        *((ub + (16 as i64)) as *f32) = u1; *((ub + (20 as i64)) as *f32) = v1;
+        *((ub + (24 as i64)) as *f32) = u0; *((ub + (28 as i64)) as *f32) = v1;
+
+        let cb: i64 = ((*st).colors as i64) + c_off;
+        *((cb + (0 as i64)) as *i32)  = abgr;
+        *((cb + (4 as i64)) as *i32)  = abgr;
+        *((cb + (8 as i64)) as *i32)  = abgr;
+        *((cb + (12 as i64)) as *i32) = abgr;
+        (*st).quad_count = q + 1;
+    }
+}
+
+fn sp_gl_state_draw_line(st: *SpGLBackendState, cmd: *SpRenderLineCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        sp_gl_state_flush(st);
+        (*st).lines_submitted = (*st).lines_submitted + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+        if (!sp_gl_state_is_active(st)) { return; }
+
+        mut x0: f32 = (*cmd).x0; mut y0: f32 = (*cmd).y0;
+        mut x1: f32 = (*cmd).x1; mut y1: f32 = (*cmd).y1;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_gl_state_read_cam(st);
+            let p0: SpVec2 = sp_camera_world_to_screen(cam, x0, y0);
+            let p1: SpVec2 = sp_camera_world_to_screen(cam, x1, y1);
+            x0 = p0.x; y0 = p0.y; x1 = p1.x; y1 = p1.y;
+        }
+        let c: SpColor = sp_u32_to_color((*cmd).color);
+        let inv: f32 = (1.0 as f32) / (255.0 as f32);
+        glDisable(3553);
+        glColor4f((c.r as f32) * inv, (c.g as f32) * inv, (c.b as f32) * inv, (c.a as f32) * inv);
+        glBegin(1);
+        glVertex2f(x0, y0);
+        glVertex2f(x1, y1);
+        glEnd();
+    }
+}
+
+fn sp_gl_state_draw_quad(st: *SpGLBackendState, cmd: *SpRenderQuadCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        if (!(*cmd).filled) {
+            sp_gl_state_flush(st);
+            (*st).quads_submitted = (*st).quads_submitted + 1;
+            mut l0 = SpRenderLineCmd { x0: (*cmd).x, y0: (*cmd).y, x1: (*cmd).x + (*cmd).w, y1: (*cmd).y, thickness: 1.0 as f32, color: (*cmd).color, screen_space: (*cmd).screen_space };
+            mut l1 = SpRenderLineCmd { x0: (*cmd).x + (*cmd).w, y0: (*cmd).y, x1: (*cmd).x + (*cmd).w, y1: (*cmd).y + (*cmd).h, thickness: 1.0 as f32, color: (*cmd).color, screen_space: (*cmd).screen_space };
+            mut l2 = SpRenderLineCmd { x0: (*cmd).x + (*cmd).w, y0: (*cmd).y + (*cmd).h, x1: (*cmd).x, y1: (*cmd).y + (*cmd).h, thickness: 1.0 as f32, color: (*cmd).color, screen_space: (*cmd).screen_space };
+            mut l3 = SpRenderLineCmd { x0: (*cmd).x, y0: (*cmd).y + (*cmd).h, x1: (*cmd).x, y1: (*cmd).y, thickness: 1.0 as f32, color: (*cmd).color, screen_space: (*cmd).screen_space };
+            sp_gl_state_draw_line(st, &l0);
+            sp_gl_state_draw_line(st, &l1);
+            sp_gl_state_draw_line(st, &l2);
+            sp_gl_state_draw_line(st, &l3);
+            return;
+        }
+
+        if ((*st).textured_mode || (*st).active_blend != (*cmd).blend_mode || (*st).quad_count >= (*st).batch_cap_quads) {
+            sp_gl_state_flush(st);
+        }
+        (*st).textured_mode = false;
+        (*st).active_tex_id = 0;
+        (*st).active_gl_tex = 0;
+        (*st).active_blend = (*cmd).blend_mode;
+        (*st).quads_submitted = (*st).quads_submitted + 1;
+
+        mut sx: f32 = (*cmd).x;
+        mut sy: f32 = (*cmd).y;
+        mut sw: f32 = (*cmd).w;
+        mut sh: f32 = (*cmd).h;
+        mut rot: f32 = (*cmd).rotation;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_gl_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, sx, sy);
+            sx = p.x; sy = p.y;
+            sw = sw * cam.zoom; sh = sh * cam.zoom;
+            rot = rot - sp_camera_effective_rot(cam);
+        }
+
+        let lx0: f32 = -(*cmd).pivot_x * sw;
+        let ly0: f32 = -(*cmd).pivot_y * sh;
+        let lx1: f32 = lx0 + sw;
+        let ly1: f32 = ly0 + sh;
+        let c: f32 = sp_cos(rot);
+        let s: f32 = sp_sin(rot);
+
+        let x0: f32 = sx + lx0 * c - ly0 * s; let y0: f32 = sy + lx0 * s + ly0 * c;
+        let x1: f32 = sx + lx1 * c - ly0 * s; let y1: f32 = sy + lx1 * s + ly0 * c;
+        let x2: f32 = sx + lx1 * c - ly1 * s; let y2: f32 = sy + lx1 * s + ly1 * c;
+        let x3: f32 = sx + lx0 * c - ly1 * s; let y3: f32 = sy + lx0 * s + ly1 * c;
+
+        let col: SpColor = sp_u32_to_color((*cmd).color);
+        let abgr: i32 = (col.a << 24) | (col.b << 16) | (col.g << 8) | col.r;
+        sp_gl_state_push_quad(st, x0, y0, x1, y1, x2, y2, x3, y3, 0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32, abgr);
+    }
+}
+
+fn sp_gl_state_draw_tex_quad(st: *SpGLBackendState, cmd: *SpRenderTexQuadCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64) || ((*st).tex_mgr as i64) == (0 as i64)) { return; }
+        let ep: *SpTextureEntry = sp_tex_mgr_get_p((*st).tex_mgr, (*cmd).texture_id);
+        if ((ep as i64) == (0 as i64)) { return; }
+
+        mut gl_tex: i32 = (*ep).gl_tex_id;
+        if (sp_gl_state_is_active(st)) {
+            gl_tex = sp_tex_mgr_sync_gl_p((*st).tex_mgr, (*cmd).texture_id);
+        }
+
+        if (!(*st).textured_mode || (*st).active_tex_id != (*cmd).texture_id || (*st).active_blend != (*cmd).blend_mode || (*st).quad_count >= (*st).batch_cap_quads) {
+            sp_gl_state_flush(st);
+        }
+        (*st).textured_mode = true;
+        (*st).active_tex_id = (*cmd).texture_id;
+        (*st).active_gl_tex = gl_tex;
+        (*st).active_blend = (*cmd).blend_mode;
+        (*st).sprites_submitted = (*st).sprites_submitted + 1;
+
+        mut sx: f32 = (*cmd).dst_x;
+        mut sy: f32 = (*cmd).dst_y;
+        mut sw: f32 = (*cmd).dst_w;
+        mut sh: f32 = (*cmd).dst_h;
+        mut rot: f32 = (*cmd).rotation;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_gl_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, sx, sy);
+            sx = p.x; sy = p.y;
+            sw = sw * cam.zoom; sh = sh * cam.zoom;
+            rot = rot - sp_camera_effective_rot(cam);
+        }
+
+        let lx0: f32 = -(*cmd).pivot_x * sw;
+        let ly0: f32 = -(*cmd).pivot_y * sh;
+        let lx1: f32 = lx0 + sw;
+        let ly1: f32 = ly0 + sh;
+        let c: f32 = sp_cos(rot);
+        let s: f32 = sp_sin(rot);
+
+        let x0: f32 = sx + lx0 * c - ly0 * s; let y0: f32 = sy + lx0 * s + ly0 * c;
+        let x1: f32 = sx + lx1 * c - ly0 * s; let y1: f32 = sy + lx1 * s + ly0 * c;
+        let x2: f32 = sx + lx1 * c - ly1 * s; let y2: f32 = sy + lx1 * s + ly1 * c;
+        let x3: f32 = sx + lx0 * c - ly1 * s; let y3: f32 = sy + lx0 * s + ly1 * c;
+
+        let tw: f32 = (*ep).width as f32;
+        let th: f32 = (*ep).height as f32;
+        mut u0: f32 = ((*cmd).src_x as f32) / tw;
+        mut v0: f32 = ((*cmd).src_y as f32) / th;
+        mut u1: f32 = (((*cmd).src_x + (*cmd).src_w) as f32) / tw;
+        mut v1: f32 = (((*cmd).src_y + (*cmd).src_h) as f32) / th;
+        if ((*cmd).flip_x) { let tu: f32 = u0; u0 = u1; u1 = tu; }
+        if ((*cmd).flip_y) { let tv: f32 = v0; v0 = v1; v1 = tv; }
+
+        let tc: SpColor = sp_u32_to_color((*cmd).color);
+        let out_a: i32 = sp_clamp_i32(((tc.a as f32) * sp_clamp01((*cmd).opacity)) as i32, 0, 255);
+        let abgr: i32 = (out_a << 24) | (tc.b << 16) | (tc.g << 8) | tc.r;
+        sp_gl_state_push_quad(st, x0, y0, x1, y1, x2, y2, x3, y3, u0, v0, u1, v1, abgr);
+    }
+}
+
+fn sp_gl_state_draw_circle(st: *SpGLBackendState, cmd: *SpRenderCircleCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        sp_gl_state_flush(st);
+        (*st).circles_submitted = (*st).circles_submitted + 1;
+        (*st).draw_calls = (*st).draw_calls + 1;
+        if (!sp_gl_state_is_active(st)) { return; }
+
+        mut cx: f32 = (*cmd).cx; mut cy: f32 = (*cmd).cy;
+        mut rad: f32 = (*cmd).radius;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_gl_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, cx, cy);
+            cx = p.x; cy = p.y; rad = rad * cam.zoom;
+        }
+        mut segs: i32 = (*cmd).segments;
+        if (segs < 8) { segs = 20; }
+        let c: SpColor = sp_u32_to_color((*cmd).color);
+        let inv: f32 = (1.0 as f32) / (255.0 as f32);
+        glDisable(3553);
+        glColor4f((c.r as f32) * inv, (c.g as f32) * inv, (c.b as f32) * inv, (c.a as f32) * inv);
+        if ((*cmd).filled) {
+            glBegin(6);
+            glVertex2f(cx, cy);
+        } else {
+            glBegin(2);
+        }
+        mut i: i32 = 0;
+        while (i <= segs) {
+            let ang: f32 = ((i as f32) / (segs as f32)) * sp_tau();
+            glVertex2f(cx + sp_cos(ang) * rad, cy + sp_sin(ang) * rad);
+            i = i + 1;
+        }
+        glEnd();
+    }
+}
+
+fn sp_gl_state_ensure_font(st: *SpGLBackendState): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (*st).font_tex_id > 0 || ((*st).tex_mgr as i64) == (0 as i64)) { return; }
+        let tid: i32 = sp_tex_mgr_create_rgba_p((*st).tex_mgr, 96, 64, sp_tex_filter_nearest(), sp_tex_wrap_clamp());
+        if (tid <= 0) { return; }
+        mut ch: i32 = 32;
+        while (ch < 96) {
+            let gx: i32 = (ch % 16) * 6;
+            let gy: i32 = (ch / 16) * 8;
+            mut row: i32 = 0;
+            while (row < 7) {
+                let mask: i32 = sp_font_glyph_row(ch, row);
+                mut col: i32 = 0;
+                while (col < 5) {
+                    if (((mask >> (4 - col)) & 1) == 1) {
+                        sp_tex_mgr_set_pixel_p((*st).tex_mgr, tid, gx + col, gy + row, -1);
+                    }
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            ch = ch + 1;
+        }
+        (*st).font_tex_id = tid;
+    }
+}
+
+fn sp_gl_state_draw_text(st: *SpGLBackendState, cmd: *SpRenderTextCmd): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (cmd as i64) == (0 as i64)) { return; }
+        sp_gl_state_ensure_font(st);
+        if ((*st).font_tex_id <= 0) { return; }
+
+        mut sx: f32 = (*cmd).x;
+        mut sy: f32 = (*cmd).y;
+        if (!(*cmd).screen_space) {
+            let cam: SpCamera2D = sp_gl_state_read_cam(st);
+            let p: SpVec2 = sp_camera_world_to_screen(cam, sx, sy);
+            sx = p.x; sy = p.y;
+        }
+        mut sc: i32 = (*cmd).scale;
+        if (sc < 1) { sc = 1; }
+        let len: i64 = sph_string_len((*cmd).text);
+        mut i: i64 = 0 as i64;
+        mut cur_x: f32 = sx;
+        let step: f32 = (6 * sc) as f32;
+        while (i < len) {
+            mut code: i32 = sph_string_char_at((*cmd).text, i);
+            if (code >= 97 && code <= 122) { code = code - 32; }
+            if (code >= 32 && code < 96) {
+                mut tc = SpRenderTexQuadCmd {
+                    texture_id: (*st).font_tex_id,
+                    src_x: (code % 16) * 6,
+                    src_y: (code / 16) * 8,
+                    src_w: 5,
+                    src_h: 7,
+                    dst_x: cur_x,
+                    dst_y: sy,
+                    dst_w: (5 * sc) as f32,
+                    dst_h: (7 * sc) as f32,
+                    pivot_x: 0.0 as f32,
+                    pivot_y: 0.0 as f32,
+                    rotation: 0.0 as f32,
+                    color: (*cmd).color,
+                    opacity: 1.0 as f32,
+                    flip_x: false,
+                    flip_y: false,
+                    blend_mode: sp_blend_alpha(),
+                    screen_space: true,
+                };
+                sp_gl_state_draw_tex_quad(st, &tc);
+            }
+            cur_x = cur_x + step;
+            i = i + (1 as i64);
+        }
+    }
+}
+
+fn sp_gl_state_get_stats(st: *SpGLBackendState, out_stats: *SpRenderStats): void {
+    unsafe {
+        if ((st as i64) == (0 as i64) || (out_stats as i64) == (0 as i64)) { return; }
+        (*out_stats).draw_calls = (*st).draw_calls;
+        (*out_stats).batch_flushes = (*st).batch_flushes;
+        (*out_stats).sprites_submitted = (*st).sprites_submitted;
+        (*out_stats).quads_submitted = (*st).quads_submitted;
+        (*out_stats).lines_submitted = (*st).lines_submitted;
+        (*out_stats).circles_submitted = (*st).circles_submitted;
+        (*out_stats).culled_sprites = (*st).culled_sprites;
+        (*out_stats).active_backend = sp_backend_kind_opengl();
+    }
+}
+
+class SpGLBackend implements SpRenderBackend {
+    state: *SpGLBackendState,
+
+    fn init(gl: *SpGLContext, tex_mgr: *SpTextureManager, w: i32, h: i32): void {
+        this.state = sp_gl_state_create(gl, tex_mgr, w, h);
+    }
+    fn destroy(): void {
+        sp_gl_state_destroy(this.state);
+        unsafe { this.state = 0 as *SpGLBackendState; }
+    }
+    fn begin_frame(clear_color: i32): void          { sp_gl_state_begin_frame(this.state, clear_color); }
+    fn end_frame(): void                             { sp_gl_state_end_frame(this.state); }
+    fn set_viewport(rect: *SpRecti): void            { sp_gl_state_set_viewport(this.state, rect); }
+    fn set_camera(cam: *SpCamera2D): void            { sp_gl_state_set_camera(this.state, cam); }
+    fn set_texture_manager(mgr: *SpTextureManager): void {
+        unsafe { if ((this.state as i64) != (0 as i64)) { (*this.state).tex_mgr = mgr; } }
+    }
+    fn draw_quad(cmd: *SpRenderQuadCmd): void        { sp_gl_state_draw_quad(this.state, cmd); }
+    fn draw_textured_quad(cmd: *SpRenderTexQuadCmd): void { sp_gl_state_draw_tex_quad(this.state, cmd); }
+    fn draw_line(cmd: *SpRenderLineCmd): void        { sp_gl_state_draw_line(this.state, cmd); }
+    fn draw_circle(cmd: *SpRenderCircleCmd): void    { sp_gl_state_draw_circle(this.state, cmd); }
+    fn draw_text(cmd: *SpRenderTextCmd): void        { sp_gl_state_draw_text(this.state, cmd); }
+    fn flush_batches(): void                         { sp_gl_state_flush(this.state); }
+    fn get_stats(out_stats: *SpRenderStats): void    { sp_gl_state_get_stats(this.state, out_stats); }
+}

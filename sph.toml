@@ -1,7 +1,7 @@
 [project]
 name = "santient-engine"
 version = "1.0.0"
-entry = "src/main.sph"
+entry = "games/bigfoot/main.sph"
 
 [compiler]
 language_version = "0.1"
@@ -11,7 +11,7 @@ triple = "x86_64-windows"
 
 [build]
 mode = "release"
-optimization = "2"
+optimization = "0"
 subsystem = "windows"
 icon = "assets/icon.ico"
 

@@ -1,0 +1,201 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - 2D & 3D Vector Types
+// ============================================================================
+
+import "scalar.sph";
+
+struct SpVec2 {
+    x: f32,
+    y: f32,
+}
+
+struct SpVec2i {
+    x: i32,
+    y: i32,
+}
+
+struct SpVec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+// --- SpVec2 ---
+
+fn sp_vec2(x: f32, y: f32): SpVec2 {
+    return SpVec2 { x: x, y: y };
+}
+
+fn sp_vec2_zero(): SpVec2 {
+    return SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+}
+
+fn sp_vec2_one(): SpVec2 {
+    return SpVec2 { x: 1.0 as f32, y: 1.0 as f32 };
+}
+
+fn sp_vec2_add(a: SpVec2, b: SpVec2): SpVec2 {
+    return SpVec2 { x: a.x + b.x, y: a.y + b.y };
+}
+
+fn sp_vec2_sub(a: SpVec2, b: SpVec2): SpVec2 {
+    return SpVec2 { x: a.x - b.x, y: a.y - b.y };
+}
+
+fn sp_vec2_mul(a: SpVec2, b: SpVec2): SpVec2 {
+    return SpVec2 { x: a.x * b.x, y: a.y * b.y };
+}
+
+fn sp_vec2_scale(v: SpVec2, s: f32): SpVec2 {
+    return SpVec2 { x: v.x * s, y: v.y * s };
+}
+
+fn sp_vec2_neg(v: SpVec2): SpVec2 {
+    return SpVec2 { x: -v.x, y: -v.y };
+}
+
+fn sp_vec2_dot(a: SpVec2, b: SpVec2): f32 {
+    return a.x * b.x + a.y * b.y;
+}
+
+fn sp_vec2_cross(a: SpVec2, b: SpVec2): f32 {
+    return a.x * b.y - a.y * b.x;
+}
+
+fn sp_vec2_len_sq(v: SpVec2): f32 {
+    return v.x * v.x + v.y * v.y;
+}
+
+fn sp_vec2_len(v: SpVec2): f32 {
+    return sp_sqrt(sp_vec2_len_sq(v));
+}
+
+fn sp_vec2_normalize(v: SpVec2): SpVec2 {
+    let l: f32 = sp_vec2_len(v);
+    if (l < sp_epsilon()) {
+        return sp_vec2_zero();
+    }
+    let inv: f32 = (1.0 as f32) / l;
+    return SpVec2 { x: v.x * inv, y: v.y * inv };
+}
+
+fn sp_vec2_dist_sq(a: SpVec2, b: SpVec2): f32 {
+    return sp_vec2_len_sq(sp_vec2_sub(b, a));
+}
+
+fn sp_vec2_dist(a: SpVec2, b: SpVec2): f32 {
+    return sp_sqrt(sp_vec2_dist_sq(a, b));
+}
+
+fn sp_vec2_angle(v: SpVec2): f32 {
+    return sp_atan2(v.y, v.x);
+}
+
+fn sp_vec2_angle_between(a: SpVec2, b: SpVec2): f32 {
+    return sp_angle_diff(sp_vec2_angle(a), sp_vec2_angle(b));
+}
+
+fn sp_vec2_from_angle(rad: f32): SpVec2 {
+    return SpVec2 { x: sp_cos(rad), y: sp_sin(rad) };
+}
+
+fn sp_vec2_rotate(v: SpVec2, rad: f32): SpVec2 {
+    let c: f32 = sp_cos(rad);
+    let s: f32 = sp_sin(rad);
+    return SpVec2 {
+        x: v.x * c - v.y * s,
+        y: v.x * s + v.y * c,
+    };
+}
+
+fn sp_vec2_lerp(a: SpVec2, b: SpVec2, t: f32): SpVec2 {
+    return SpVec2 {
+        x: sp_lerp(a.x, b.x, t),
+        y: sp_lerp(a.y, b.y, t),
+    };
+}
+
+fn sp_vec2_perp(v: SpVec2): SpVec2 {
+    return SpVec2 { x: -v.y, y: v.x };
+}
+
+fn sp_vec2_reflect(v: SpVec2, normal: SpVec2): SpVec2 {
+    let d: f32 = (2.0 as f32) * sp_vec2_dot(v, normal);
+    return SpVec2 { x: v.x - d * normal.x, y: v.y - d * normal.y };
+}
+
+fn sp_vec2_min(a: SpVec2, b: SpVec2): SpVec2 {
+    return SpVec2 { x: sp_min_f32(a.x, b.x), y: sp_min_f32(a.y, b.y) };
+}
+
+fn sp_vec2_max(a: SpVec2, b: SpVec2): SpVec2 {
+    return SpVec2 { x: sp_max_f32(a.x, b.x), y: sp_max_f32(a.y, b.y) };
+}
+
+// --- SpVec2i ---
+
+fn sp_vec2i(x: i32, y: i32): SpVec2i {
+    return SpVec2i { x: x, y: y };
+}
+
+fn sp_vec2i_add(a: SpVec2i, b: SpVec2i): SpVec2i {
+    return SpVec2i { x: a.x + b.x, y: a.y + b.y };
+}
+
+fn sp_vec2i_sub(a: SpVec2i, b: SpVec2i): SpVec2i {
+    return SpVec2i { x: a.x - b.x, y: a.y - b.y };
+}
+
+// --- SpVec3 ---
+
+fn sp_vec3(x: f32, y: f32, z: f32): SpVec3 {
+    return SpVec3 { x: x, y: y, z: z };
+}
+
+fn sp_vec3_zero(): SpVec3 {
+    return SpVec3 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32 };
+}
+
+fn sp_vec3_add(a: SpVec3, b: SpVec3): SpVec3 {
+    return SpVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+fn sp_vec3_sub(a: SpVec3, b: SpVec3): SpVec3 {
+    return SpVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+}
+
+fn sp_vec3_scale(v: SpVec3, s: f32): SpVec3 {
+    return SpVec3 { x: v.x * s, y: v.y * s, z: v.z * s };
+}
+
+fn sp_vec3_dot(a: SpVec3, b: SpVec3): f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+fn sp_vec3_cross(a: SpVec3, b: SpVec3): SpVec3 {
+    return SpVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    };
+}
+
+fn sp_vec3_len_sq(v: SpVec3): f32 {
+    return v.x * v.x + v.y * v.y + v.z * v.z;
+}
+
+fn sp_vec3_len(v: SpVec3): f32 {
+    return sp_sqrt(sp_vec3_len_sq(v));
+}
+
+fn sp_vec3_normalize(v: SpVec3): SpVec3 {
+    let l: f32 = sp_vec3_len(v);
+    if (l < sp_epsilon()) {
+        return sp_vec3_zero();
+    }
+    let inv: f32 = (1.0 as f32) / l;
+    return SpVec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv };
+}
+

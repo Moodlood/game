@@ -1,0 +1,487 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - 2D Narrowphase Collision & Manifold Solver
+// Supports AABB, Circle, OBB, Capsule, and ConvexPolygon (SAT) manifolds.
+// Uses <= 3 pointer arguments per function for sphc v0.2.2 Win64 safety.
+// ============================================================================
+
+import "../math/scalar.sph";
+import "../math/vec.sph";
+import "../math/geom.sph";
+import "aabb.sph";
+import "shapes.sph";
+
+struct SpContactManifold {
+    hit: bool,
+    normal_x: f32,      // unit normal pointing from A -> B
+    normal_y: f32,
+    penetration: f32,
+    contact_x: f32,
+    contact_y: f32,
+}
+
+struct SpBodyShapePair {
+    shape: *SpShape2D,
+    x: f32,
+    y: f32,
+    rot: f32,
+}
+
+// World-space polygon workspace (up to 8 vertices)
+struct SpWorldPoly {
+    count: i32,
+    vx0: f32, vx1: f32, vx2: f32, vx3: f32, vx4: f32, vx5: f32, vx6: f32, vx7: f32,
+    vy0: f32, vy1: f32, vy2: f32, vy3: f32, vy4: f32, vy5: f32, vy6: f32, vy7: f32,
+    cx: f32,
+    cy: f32,
+}
+
+fn sp_manifold_empty(): SpContactManifold {
+    return SpContactManifold {
+        hit: false, normal_x: 0.0 as f32, normal_y: 0.0 as f32,
+        penetration: 0.0 as f32, contact_x: 0.0 as f32, contact_y: 0.0 as f32,
+    };
+}
+
+fn sp_wpoly_set(wp: *SpWorldPoly, idx: i32, x: f32, y: f32): void {
+    unsafe {
+        if (idx == 0) { (*wp).vx0 = x; (*wp).vy0 = y; }
+        else if (idx == 1) { (*wp).vx1 = x; (*wp).vy1 = y; }
+        else if (idx == 2) { (*wp).vx2 = x; (*wp).vy2 = y; }
+        else if (idx == 3) { (*wp).vx3 = x; (*wp).vy3 = y; }
+        else if (idx == 4) { (*wp).vx4 = x; (*wp).vy4 = y; }
+        else if (idx == 5) { (*wp).vx5 = x; (*wp).vy5 = y; }
+        else if (idx == 6) { (*wp).vx6 = x; (*wp).vy6 = y; }
+        else if (idx == 7) { (*wp).vx7 = x; (*wp).vy7 = y; }
+    }
+}
+
+fn sp_wpoly_get_x(wp: *SpWorldPoly, idx: i32): f32 {
+    unsafe {
+        if (idx == 0) { return (*wp).vx0; }
+        if (idx == 1) { return (*wp).vx1; }
+        if (idx == 2) { return (*wp).vx2; }
+        if (idx == 3) { return (*wp).vx3; }
+        if (idx == 4) { return (*wp).vx4; }
+        if (idx == 5) { return (*wp).vx5; }
+        if (idx == 6) { return (*wp).vx6; }
+        return (*wp).vx7;
+    }
+}
+
+fn sp_wpoly_get_y(wp: *SpWorldPoly, idx: i32): f32 {
+    unsafe {
+        if (idx == 0) { return (*wp).vy0; }
+        if (idx == 1) { return (*wp).vy1; }
+        if (idx == 2) { return (*wp).vy2; }
+        if (idx == 3) { return (*wp).vy3; }
+        if (idx == 4) { return (*wp).vy4; }
+        if (idx == 5) { return (*wp).vy5; }
+        if (idx == 6) { return (*wp).vy6; }
+        return (*wp).vy7;
+    }
+}
+
+// Extracts world-space vertices for AABB, OBB, or ConvexPolygon
+fn sp_extract_world_poly(p: *SpBodyShapePair, wp: *SpWorldPoly): bool {
+    unsafe {
+        let s: *SpShape2D = (*p).shape;
+        let k: i32 = (*s).kind;
+        let wc: SpVec2 = sp_shape_world_center(s, (*p).x, (*p).y, (*p).rot);
+        (*wp).cx = wc.x;
+        (*wp).cy = wc.y;
+
+        if (k == sp_col_shape_aabb() || k == sp_col_shape_obb()) {
+            let hw: f32 = (*s).half_w;
+            let hh: f32 = (*s).half_h;
+            mut rot: f32 = 0.0 as f32;
+            if (k == sp_col_shape_obb()) { rot = (*p).rot; }
+            let c: f32 = sp_cos(rot);
+            let sn: f32 = sp_sin(rot);
+            // CCW / CW box corners
+            sp_wpoly_set(wp, 0, wc.x + (-hw * c - (-hh) * sn), wc.y + (-hw * sn + (-hh) * c));
+            sp_wpoly_set(wp, 1, wc.x + ( hw * c - (-hh) * sn), wc.y + ( hw * sn + (-hh) * c));
+            sp_wpoly_set(wp, 2, wc.x + ( hw * c -   hh  * sn), wc.y + ( hw * sn +   hh  * c));
+            sp_wpoly_set(wp, 3, wc.x + (-hw * c -   hh  * sn), wc.y + (-hw * sn +   hh  * c));
+            (*wp).count = 4;
+            return true;
+        }
+        if (k == sp_col_shape_polygon()) {
+            let vc: i32 = (*s).vert_count;
+            if (vc < 3) { (*wp).count = 0; return false; }
+            let c: f32 = sp_cos((*p).rot);
+            let sn: f32 = sp_sin((*p).rot);
+            mut i: i32 = 0;
+            while (i < vc) {
+                let lx: f32 = sp_shape_poly_get_x(s, i);
+                let ly: f32 = sp_shape_poly_get_y(s, i);
+                sp_wpoly_set(wp, i, wc.x + (lx * c - ly * sn), wc.y + (lx * sn + ly * c));
+                i = i + 1;
+            }
+            (*wp).count = vc;
+            return true;
+        }
+        (*wp).count = 0;
+        return false;
+    }
+}
+
+fn sp_poly_project(wp: *SpWorldPoly, axis: SpVec2, out_min_max: *SpVec2): void {
+    unsafe {
+        mut min_p: f32 = 100000000.0 as f32;
+        mut max_p: f32 = -100000000.0 as f32;
+        mut i: i32 = 0;
+        while (i < (*wp).count) {
+            let vx: f32 = sp_wpoly_get_x(wp, i);
+            let vy: f32 = sp_wpoly_get_y(wp, i);
+            let d: f32 = vx * axis.x + vy * axis.y;
+            if (d < min_p) { min_p = d; }
+            if (d > max_p) { max_p = d; }
+            i = i + 1;
+        }
+        (*out_min_max).x = min_p;
+        (*out_min_max).y = max_p;
+    }
+}
+
+fn sp_sat_test_axes(poly_axes: *SpWorldPoly, pa: *SpWorldPoly, pb: *SpWorldPoly,
+                    best_pen: *f32, best_nx: *f32, best_ny: *f32): bool {
+    unsafe {
+        let cnt: i32 = (*poly_axes).count;
+        mut i: i32 = 0;
+        while (i < cnt) {
+            let j: i32 = (i + 1) % cnt;
+            let ex: f32 = sp_wpoly_get_x(poly_axes, j) - sp_wpoly_get_x(poly_axes, i);
+            let ey: f32 = sp_wpoly_get_y(poly_axes, j) - sp_wpoly_get_y(poly_axes, i);
+            let elen: f32 = sp_sqrt(ex * ex + ey * ey);
+            if (elen > sp_epsilon()) {
+                let axis = SpVec2 { x: -ey / elen, y: ex / elen };
+                mut ra = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+                mut rb = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+                sp_poly_project(pa, axis, &ra);
+                sp_poly_project(pb, axis, &rb);
+                if (ra.y <= rb.x || rb.y <= ra.x) {
+                    return false;
+                }
+                let overlap: f32 = sp_min_f32(ra.y, rb.y) - sp_max_f32(ra.x, rb.x);
+                if (overlap < (*best_pen)) {
+                    *best_pen = overlap;
+                    *best_nx = axis.x;
+                    *best_ny = axis.y;
+                }
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+fn sp_collide_polys_sat(pa: *SpWorldPoly, pb: *SpWorldPoly, out_m: *SpContactManifold): bool {
+    unsafe {
+        mut best_pen: f32 = 100000000.0 as f32;
+        mut best_nx: f32 = 1.0 as f32;
+        mut best_ny: f32 = 0.0 as f32;
+
+        if (!sp_sat_test_axes(pa, pa, pb, &best_pen, &best_nx, &best_ny)) {
+            (*out_m).hit = false;
+            return false;
+        }
+        if (!sp_sat_test_axes(pb, pa, pb, &best_pen, &best_nx, &best_ny)) {
+            (*out_m).hit = false;
+            return false;
+        }
+
+        // Ensure normal points A -> B
+        let abx: f32 = (*pb).cx - (*pa).cx;
+        let aby: f32 = (*pb).cy - (*pa).cy;
+        if ((abx * best_nx + aby * best_ny) < (0.0 as f32)) {
+            best_nx = -best_nx;
+            best_ny = -best_ny;
+        }
+
+        (*out_m).hit = true;
+        (*out_m).normal_x = best_nx;
+        (*out_m).normal_y = best_ny;
+        (*out_m).penetration = best_pen;
+        (*out_m).contact_x = ((*pa).cx + (*pb).cx) * (0.5 as f32);
+        (*out_m).contact_y = ((*pa).cy + (*pb).cy) * (0.5 as f32);
+        return true;
+    }
+}
+
+fn sp_collide_aabb_aabb(pa: *SpBodyShapePair, pb: *SpBodyShapePair, out_m: *SpContactManifold): bool {
+    unsafe {
+        let ca: SpVec2 = sp_shape_world_center((*pa).shape, (*pa).x, (*pa).y, (*pa).rot);
+        let cb: SpVec2 = sp_shape_world_center((*pb).shape, (*pb).x, (*pb).y, (*pb).rot);
+        let dx: f32 = cb.x - ca.x;
+        let dy: f32 = cb.y - ca.y;
+        let ox: f32 = ((*(*pa).shape).half_w + (*(*pb).shape).half_w) - sp_abs_f32(dx);
+        let oy: f32 = ((*(*pa).shape).half_h + (*(*pb).shape).half_h) - sp_abs_f32(dy);
+        if (ox <= (0.0 as f32) || oy <= (0.0 as f32)) {
+            (*out_m).hit = false;
+            return false;
+        }
+        (*out_m).hit = true;
+        if (ox < oy) {
+            mut nx: f32 = 1.0 as f32;
+            if (dx < (0.0 as f32)) { nx = -1.0 as f32; }
+            (*out_m).normal_x = nx;
+            (*out_m).normal_y = 0.0 as f32;
+            (*out_m).penetration = ox;
+            (*out_m).contact_x = ca.x + nx * (*(*pa).shape).half_w;
+            (*out_m).contact_y = (ca.y + cb.y) * (0.5 as f32);
+        } else {
+            mut ny: f32 = 1.0 as f32;
+            if (dy < (0.0 as f32)) { ny = -1.0 as f32; }
+            (*out_m).normal_x = 0.0 as f32;
+            (*out_m).normal_y = ny;
+            (*out_m).penetration = oy;
+            (*out_m).contact_x = (ca.x + cb.x) * (0.5 as f32);
+            (*out_m).contact_y = ca.y + ny * (*(*pa).shape).half_h;
+        }
+        return true;
+    }
+}
+
+fn sp_collide_circle_circle(pa: *SpBodyShapePair, pb: *SpBodyShapePair, out_m: *SpContactManifold): bool {
+    unsafe {
+        let ca: SpVec2 = sp_shape_world_center((*pa).shape, (*pa).x, (*pa).y, (*pa).rot);
+        let cb: SpVec2 = sp_shape_world_center((*pb).shape, (*pb).x, (*pb).y, (*pb).rot);
+        let ra: f32 = (*(*pa).shape).radius;
+        let rb: f32 = (*(*pb).shape).radius;
+        let dx: f32 = cb.x - ca.x;
+        let dy: f32 = cb.y - ca.y;
+        let rsum: f32 = ra + rb;
+        let d2: f32 = dx * dx + dy * dy;
+        if (d2 >= (rsum * rsum)) {
+            (*out_m).hit = false;
+            return false;
+        }
+        let d: f32 = sp_sqrt(d2);
+        (*out_m).hit = true;
+        if (d > sp_epsilon()) {
+            let nx: f32 = dx / d;
+            let ny: f32 = dy / d;
+            (*out_m).normal_x = nx;
+            (*out_m).normal_y = ny;
+            (*out_m).penetration = rsum - d;
+            (*out_m).contact_x = ca.x + nx * ra;
+            (*out_m).contact_y = ca.y + ny * ra;
+        } else {
+            (*out_m).normal_x = 0.0 as f32;
+            (*out_m).normal_y = -1.0 as f32;
+            (*out_m).penetration = rsum;
+            (*out_m).contact_x = ca.x;
+            (*out_m).contact_y = ca.y;
+        }
+        return true;
+    }
+}
+
+fn sp_collide_circle_poly(circ: *SpBodyShapePair, poly_pair: *SpBodyShapePair, out_m: *SpContactManifold): bool {
+    unsafe {
+        let cc: SpVec2 = sp_shape_world_center((*circ).shape, (*circ).x, (*circ).y, (*circ).rot);
+        let rad: f32 = (*(*circ).shape).radius;
+        mut wp = SpWorldPoly {
+            count: 0,
+            vx0: 0.0 as f32, vx1: 0.0 as f32, vx2: 0.0 as f32, vx3: 0.0 as f32,
+            vx4: 0.0 as f32, vx5: 0.0 as f32, vx6: 0.0 as f32, vx7: 0.0 as f32,
+            vy0: 0.0 as f32, vy1: 0.0 as f32, vy2: 0.0 as f32, vy3: 0.0 as f32,
+            vy4: 0.0 as f32, vy5: 0.0 as f32, vy6: 0.0 as f32, vy7: 0.0 as f32,
+            cx: 0.0 as f32, cy: 0.0 as f32,
+        };
+        if (!sp_extract_world_poly(poly_pair, &wp)) {
+            (*out_m).hit = false;
+            return false;
+        }
+
+        // Find closest point on any polygon edge + check if center is inside polygon
+        mut best_d2: f32 = 100000000.0 as f32;
+        mut best_qx: f32 = cc.x;
+        mut best_qy: f32 = cc.y;
+        mut inside: bool = true;
+        mut pos_sign: i32 = 0;
+
+        mut i: i32 = 0;
+        while (i < wp.count) {
+            let j: i32 = (i + 1) % wp.count;
+            let ax: f32 = sp_wpoly_get_x(&wp, i);
+            let ay: f32 = sp_wpoly_get_y(&wp, i);
+            let bx: f32 = sp_wpoly_get_x(&wp, j);
+            let by: f32 = sp_wpoly_get_y(&wp, j);
+
+            let seg = SpSegment { ax: ax, ay: ay, bx: bx, by: by };
+            let cp: SpVec2 = sp_segment_closest_point(seg, cc.x, cc.y);
+            let dx: f32 = cc.x - cp.x;
+            let dy: f32 = cc.y - cp.y;
+            let d2: f32 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_qx = cp.x;
+                best_qy = cp.y;
+            }
+
+            let cross: f32 = (bx - ax) * (cc.y - ay) - (by - ay) * (cc.x - ax);
+            if (cross > (0.0 as f32)) {
+                if (pos_sign < 0) { inside = false; }
+                pos_sign = 1;
+            } else if (cross < (0.0 as f32)) {
+                if (pos_sign > 0) { inside = false; }
+                pos_sign = -1;
+            }
+            i = i + 1;
+        }
+
+        if (!inside && best_d2 >= (rad * rad)) {
+            (*out_m).hit = false;
+            return false;
+        }
+
+        let dist: f32 = sp_sqrt(best_d2);
+        (*out_m).hit = true;
+        (*out_m).contact_x = best_qx;
+        (*out_m).contact_y = best_qy;
+
+        if (dist > sp_epsilon()) {
+            // Vector from circle center to closest point on poly (if outside, points circle -> poly)
+            mut nx: f32 = (best_qx - cc.x) / dist;
+            mut ny: f32 = (best_qy - cc.y) / dist;
+            if (inside) {
+                nx = -nx;
+                ny = -ny;
+                (*out_m).penetration = rad + dist;
+            } else {
+                (*out_m).penetration = rad - dist;
+            }
+            (*out_m).normal_x = nx;
+            (*out_m).normal_y = ny;
+        } else {
+            let abx: f32 = wp.cx - cc.x;
+            let aby: f32 = wp.cy - cc.y;
+            let ablen: f32 = sp_sqrt(abx * abx + aby * aby);
+            if (ablen > sp_epsilon()) {
+                (*out_m).normal_x = abx / ablen;
+                (*out_m).normal_y = aby / ablen;
+            } else {
+                (*out_m).normal_x = 0.0 as f32;
+                (*out_m).normal_y = 1.0 as f32;
+            }
+            (*out_m).penetration = rad;
+        }
+        return true;
+    }
+}
+
+fn sp_capsule_endpoints(p: *SpBodyShapePair, out_a: *SpVec2, out_b: *SpVec2): void {
+    unsafe {
+        let s: *SpShape2D = (*p).shape;
+        let wc: SpVec2 = sp_shape_world_center(s, (*p).x, (*p).y, (*p).rot);
+        let hl: f32 = (*s).cap_half_len;
+        let dx: f32 = -sp_sin((*p).rot) * hl;
+        let dy: f32 = sp_cos((*p).rot) * hl;
+        (*out_a).x = wc.x - dx;
+        (*out_a).y = wc.y - dy;
+        (*out_b).x = wc.x + dx;
+        (*out_b).y = wc.y + dy;
+    }
+}
+
+// Capsule reduced to Circle centered at closest point on capsule segment to target
+fn sp_collide_capsule_other(cap: *SpBodyShapePair, other: *SpBodyShapePair, out_m: *SpContactManifold): bool {
+    unsafe {
+        mut a0 = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+        mut b0 = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+        sp_capsule_endpoints(cap, &a0, &b0);
+
+        mut target: SpVec2 = sp_shape_world_center((*other).shape, (*other).x, (*other).y, (*other).rot);
+        if ((*(*other).shape).kind == sp_col_shape_capsule()) {
+            mut a1 = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+            mut b1 = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+            sp_capsule_endpoints(other, &a1, &b1);
+            let seg1 = SpSegment { ax: a1.x, ay: a1.y, bx: b1.x, by: b1.y };
+            let seg0 = SpSegment { ax: a0.x, ay: a0.y, bx: b0.x, by: b0.y };
+            let p0: SpVec2 = sp_segment_closest_point(seg0, target.x, target.y);
+            target = sp_segment_closest_point(seg1, p0.x, p0.y);
+            let p0_ref: SpVec2 = sp_segment_closest_point(seg0, target.x, target.y);
+            mut sh0: SpShape2D = sp_shape_make_circle((*(*cap).shape).radius);
+            mut sh1: SpShape2D = sp_shape_make_circle((*(*other).shape).radius);
+            mut pair0 = SpBodyShapePair { shape: &sh0, x: p0_ref.x, y: p0_ref.y, rot: 0.0 as f32 };
+            mut pair1 = SpBodyShapePair { shape: &sh1, x: target.x, y: target.y, rot: 0.0 as f32 };
+            return sp_collide_circle_circle(&pair0, &pair1, out_m);
+        }
+
+        let seg = SpSegment { ax: a0.x, ay: a0.y, bx: b0.x, by: b0.y };
+        let cp: SpVec2 = sp_segment_closest_point(seg, target.x, target.y);
+        mut cap_circ: SpShape2D = sp_shape_make_circle((*(*cap).shape).radius);
+        mut c_pair = SpBodyShapePair { shape: &cap_circ, x: cp.x, y: cp.y, rot: 0.0 as f32 };
+
+        if ((*(*other).shape).kind == sp_col_shape_circle()) {
+            return sp_collide_circle_circle(&c_pair, other, out_m);
+        }
+        return sp_collide_circle_poly(&c_pair, other, out_m);
+    }
+}
+
+fn sp_collide_pairs(pa: *SpBodyShapePair, pb: *SpBodyShapePair, out_m: *SpContactManifold): bool {
+    unsafe {
+        if ((pa as i64) == (0 as i64) || (pb as i64) == (0 as i64) || (out_m as i64) == (0 as i64)) {
+            return false;
+        }
+        let ka: i32 = (*(*pa).shape).kind;
+        let kb: i32 = (*(*pb).shape).kind;
+
+        if (ka == sp_col_shape_aabb() && kb == sp_col_shape_aabb()) {
+            return sp_collide_aabb_aabb(pa, pb, out_m);
+        }
+        if (ka == sp_col_shape_circle() && kb == sp_col_shape_circle()) {
+            return sp_collide_circle_circle(pa, pb, out_m);
+        }
+        if (ka == sp_col_shape_capsule()) {
+            return sp_collide_capsule_other(pa, pb, out_m);
+        }
+        if (kb == sp_col_shape_capsule()) {
+            let hit: bool = sp_collide_capsule_other(pb, pa, out_m);
+            if (hit) {
+                (*out_m).normal_x = -(*out_m).normal_x;
+                (*out_m).normal_y = -(*out_m).normal_y;
+            }
+            return hit;
+        }
+        if (ka == sp_col_shape_circle()) {
+            return sp_collide_circle_poly(pa, pb, out_m);
+        }
+        if (kb == sp_col_shape_circle()) {
+            let hit: bool = sp_collide_circle_poly(pb, pa, out_m);
+            if (hit) {
+                (*out_m).normal_x = -(*out_m).normal_x;
+                (*out_m).normal_y = -(*out_m).normal_y;
+            }
+            return hit;
+        }
+
+        // Polygon / OBB / AABB SAT
+        mut wpa = SpWorldPoly {
+            count: 0,
+            vx0: 0.0 as f32, vx1: 0.0 as f32, vx2: 0.0 as f32, vx3: 0.0 as f32,
+            vx4: 0.0 as f32, vx5: 0.0 as f32, vx6: 0.0 as f32, vx7: 0.0 as f32,
+            vy0: 0.0 as f32, vy1: 0.0 as f32, vy2: 0.0 as f32, vy3: 0.0 as f32,
+            vy4: 0.0 as f32, vy5: 0.0 as f32, vy6: 0.0 as f32, vy7: 0.0 as f32,
+            cx: 0.0 as f32, cy: 0.0 as f32,
+        };
+        mut wpb = SpWorldPoly {
+            count: 0,
+            vx0: 0.0 as f32, vx1: 0.0 as f32, vx2: 0.0 as f32, vx3: 0.0 as f32,
+            vx4: 0.0 as f32, vx5: 0.0 as f32, vx6: 0.0 as f32, vx7: 0.0 as f32,
+            vy0: 0.0 as f32, vy1: 0.0 as f32, vy2: 0.0 as f32, vy3: 0.0 as f32,
+            vy4: 0.0 as f32, vy5: 0.0 as f32, vy6: 0.0 as f32, vy7: 0.0 as f32,
+            cx: 0.0 as f32, cy: 0.0 as f32,
+        };
+        if (!sp_extract_world_poly(pa, &wpa) || !sp_extract_world_poly(pb, &wpb)) {
+            (*out_m).hit = false;
+            return false;
+        }
+        return sp_collide_polys_sat(&wpa, &wpb, out_m);
+    }
+}
+

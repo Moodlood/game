@@ -1,0 +1,84 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Core (SpFmtBuf, SpConfig, SpLogger, Leak Check)
+// ============================================================================
+
+import "../../framework/core/runtime_ffi.sph";
+import "../../framework/core/error.sph";
+import "../../framework/core/fmt.sph";
+import "../../framework/core/log.sph";
+import "../../framework/core/config.sph";
+
+extern "C" fn remove(path: string): i32;
+
+fn assert_true(cond: bool, msg: string, &fails: i32): void {
+    if (!cond) {
+        println(msg);
+        fails = fails + 1;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    // 1. SpFmtBuf formatting without per-call heap churn
+    mut buf: SpFmtBuf = sp_fmt_create(256 as i64);
+    let allocs_after_init: i64 = sph_alloc_count();
+    mut iter: i32 = 0;
+    while (iter < 500) {
+        sp_fmt_reset(buf);
+        sp_fmt_append_str(buf, "FPS:");
+        sp_fmt_append_i32(buf, 60);
+        sp_fmt_append_str(buf, " DT:");
+        sp_fmt_append_f32(buf, 16.67 as f32, 2);
+        sp_fmt_append_str(buf, " COINS:");
+        sp_fmt_append_i32_pad2(buf, 7);
+        iter = iter + 1;
+    }
+    let allocs_after_loop: i64 = sph_alloc_count();
+    assert_true(allocs_after_loop == allocs_after_init, "FAIL: SpFmtBuf allocated during hot loop", fails);
+    assert_true(buf.len == (24 as i64), "FAIL: SpFmtBuf unexpected formatted length", fails);
+    sp_fmt_destroy(buf);
+
+    // 2. SpEngineConfig validation rules
+    let good_cfg: SpEngineConfig = sp_config_default();
+    mut err: SpError = sp_error_make(sp_err_ok(), "Test", "");
+    assert_true(sp_config_check(good_cfg, err), "FAIL: default config rejected", fails);
+
+    mut bad_dim: SpEngineConfig = sp_config_default();
+    bad_dim.window_width = 0;
+    assert_true(!sp_config_check(bad_dim, err), "FAIL: zero window_width accepted", fails);
+    assert_true(err.code == sp_err_invalid_config(), "FAIL: wrong error code for bad dim", fails);
+
+    mut bad_dt: SpEngineConfig = sp_config_default();
+    bad_dt.fixed_dt = 0.0 as f32;
+    assert_true(!sp_config_check(bad_dt, err), "FAIL: zero fixed_dt accepted", fails);
+
+    mut bad_vol: SpEngineConfig = sp_config_default();
+    bad_vol.master_volume = 1.5 as f32;
+    assert_true(!sp_config_check(bad_vol, err), "FAIL: invalid master_volume accepted", fails);
+
+    // 3. SpLogger console & file output
+    let log_path: string = "test_core_logger.tmp.log";
+    mut logger: SpLogger = sp_log_create(sp_log_level_info(), false, true, log_path);
+    sp_log_debug(logger, "Test", "Should be filtered at INFO level");
+    sp_log_info(logger, "Test", "Hello Framework Logger");
+    sp_log_warn(logger, "Test", "Sample warning");
+    sp_log_error(logger, "Test", "Sample error");
+    sp_log_destroy(logger);
+
+    assert_true(sph_file_exists(log_path) != 0, "FAIL: logger did not create log file", fails);
+    remove(log_path);
+
+    // 4. Leak parity check
+    assert_true(sph_alloc_count() == sph_free_count(), "FAIL: core test leaked heap allocations", fails);
+    assert_true(sph_current_bytes() == (0 as i64), "FAIL: core test current_bytes != 0", fails);
+
+    if (fails == 0) {
+        println("PASS: test_core (all checks passed, zero leaks)");
+        return 0;
+    }
+    return 1;
+}

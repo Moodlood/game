@@ -1,0 +1,670 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Software Framebuffer Canvas & Rasterizer
+// Framework-owned rasterization, alpha-blended sprite blitting & 5x7 font.
+// Uses libsph_gui.a strictly for Win32 DIB surface creation & StretchBlt present.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../core/fmt.sph";
+import "../platform/win32_ffi.sph";
+import "../math/vec.sph";
+import "../math/color.sph";
+
+struct SpCanvas {
+    handle: *void,
+    width: i32,
+    height: i32,
+    pixels: *i32,
+    is_valid: bool,
+    owns_pixels: bool,
+}
+
+fn sp_canvas_create_null(): SpCanvas {
+    unsafe {
+        return SpCanvas {
+            handle: 0 as *void,
+            width: 0,
+            height: 0,
+            pixels: 0 as *i32,
+            is_valid: false,
+            owns_pixels: false,
+        };
+    }
+}
+
+fn sp_canvas_create(hwnd: *void, width: i32, height: i32): SpCanvas {
+    let c: *void = sph_canvas_create(hwnd, width, height);
+    mut ok: bool = false;
+    unsafe {
+        ok = (c as i64) != (0 as i64);
+    }
+    if (!ok) {
+        return sp_canvas_create_null();
+    }
+    let pix: *i32 = sph_canvas_get_pixels(c);
+    return SpCanvas {
+        handle: c,
+        width: width,
+        height: height,
+        pixels: pix,
+        is_valid: true,
+        owns_pixels: false,
+    };
+}
+
+fn sp_canvas_create_offscreen(width: i32, height: i32): SpCanvas {
+    if (width <= 0 || height <= 0) {
+        return sp_canvas_create_null();
+    }
+    let bytes: i64 = (width as i64) * (height as i64) * (4 as i64);
+    unsafe {
+        let mem: *i32 = sph_alloc(bytes) as *i32;
+        if ((mem as i64) == (0 as i64)) {
+            return sp_canvas_create_null();
+        }
+        memset(mem as *void, 0, bytes);
+        return SpCanvas {
+            handle: 0 as *void,
+            width: width,
+            height: height,
+            pixels: mem,
+            is_valid: true,
+            owns_pixels: true,
+        };
+    }
+}
+
+fn sp_canvas_from_ptr(p: *SpCanvas): SpCanvas {
+    unsafe {
+        if ((p as i64) == (0 as i64)) { return sp_canvas_create_null(); }
+        return SpCanvas {
+            handle: (*p).handle,
+            width: (*p).width,
+            height: (*p).height,
+            pixels: (*p).pixels,
+            is_valid: (*p).is_valid,
+            owns_pixels: (*p).owns_pixels,
+        };
+    }
+}
+
+fn sp_canvas_destroy(&ce: SpCanvas): void {
+    if (!ce.is_valid) { return; }
+    unsafe {
+        if (ce.owns_pixels) {
+            if ((ce.pixels as i64) != (0 as i64)) {
+                sph_free(ce.pixels as *void);
+            }
+        } else if ((ce.handle as i64) != (0 as i64)) {
+            sph_canvas_destroy(ce.handle);
+        }
+        ce.handle = 0 as *void;
+        ce.pixels = 0 as *i32;
+    }
+    ce.is_valid = false;
+    ce.owns_pixels = false;
+}
+
+fn sp_canvas_clear(ce: SpCanvas, color: i32): void {
+    if (!ce.is_valid) { return; }
+    // SIMD i32x4 4-pixel store when total pixel count is multiple of 4
+    let total: i32 = ce.width * ce.height;
+    let cvec = i32x4::splat(color);
+    mut i: i32 = 0;
+    unsafe {
+        while ((i + 4) <= total) {
+            let ptr: *i32 = ((ce.pixels as i64) + ((i * 4) as i64)) as *i32;
+            i32x4::store(ptr, cvec);
+            i = i + 4;
+        }
+        while (i < total) {
+            let ptr: *i32 = ((ce.pixels as i64) + ((i * 4) as i64)) as *i32;
+            *ptr = color;
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_canvas_set_pixel(ce: SpCanvas, x: i32, y: i32, color: i32): void {
+    if (!ce.is_valid) { return; }
+    if (x >= 0 && x < ce.width && y >= 0 && y < ce.height) {
+        unsafe {
+            let offset: i64 = ((y as i64) * (ce.width as i64)) + (x as i64);
+            let ptr: *i32 = ((ce.pixels as i64) + (offset * (4 as i64))) as *i32;
+            *ptr = color;
+        }
+    }
+}
+
+fn sp_canvas_plot(ce: *SpCanvas, pos: *SpVec2i, color: i32): void {
+    unsafe {
+        if ((ce as i64) == (0 as i64) || (pos as i64) == (0 as i64) || !(*ce).is_valid) { return; }
+        let px: i32 = (*pos).x;
+        let py: i32 = (*pos).y;
+        if (px >= 0 && px < (*ce).width && py >= 0 && py < (*ce).height) {
+            let offset: i64 = ((py as i64) * ((*ce).width as i64)) + (px as i64);
+            let ptr: *i32 = (((*ce).pixels as i64) + (offset * (4 as i64))) as *i32;
+            *ptr = color;
+        }
+    }
+}
+
+fn sp_canvas_get_pixel(ce: SpCanvas, x: i32, y: i32): i32 {
+    if (!ce.is_valid) { return 0; }
+    if (x >= 0 && x < ce.width && y >= 0 && y < ce.height) {
+        unsafe {
+            let offset: i64 = ((y as i64) * (ce.width as i64)) + (x as i64);
+            let ptr: *i32 = ((ce.pixels as i64) + (offset * (4 as i64))) as *i32;
+            return *ptr;
+        }
+    }
+    return 0;
+}
+
+fn sp_canvas_blend_pixel(ce: SpCanvas, x: i32, y: i32, color: i32): void {
+    let a: i32 = (color >> 24) & 255;
+    if (a <= 0) { return; }
+    if (a >= 255) {
+        sp_canvas_set_pixel(ce, x, y, color);
+        return;
+    }
+    if (x < 0 || x >= ce.width || y < 0 || y >= ce.height) { return; }
+    let dst: i32 = sp_canvas_get_pixel(ce, x, y);
+    let inv_a: i32 = 255 - a;
+    let r: i32 = ((((color >> 16) & 255) * a) + (((dst >> 16) & 255) * inv_a)) >> 8;
+    let g: i32 = ((((color >> 8) & 255) * a) + (((dst >> 8) & 255) * inv_a)) >> 8;
+    let b: i32 = (((color & 255) * a) + ((dst & 255) * inv_a)) >> 8;
+    let out: i32 = (255 << 24) | (r << 16) | (g << 8) | b;
+    sp_canvas_set_pixel(ce, x, y, out);
+}
+
+fn sp_canvas_add_pixel(ce: SpCanvas, x: i32, y: i32, color: i32): void {
+    let a: i32 = (color >> 24) & 255;
+    if (a <= 0) { return; }
+    if (x < 0 || x >= ce.width || y < 0 || y >= ce.height) { return; }
+    let dst: i32 = sp_canvas_get_pixel(ce, x, y);
+    mut r: i32 = ((dst >> 16) & 255) + ((((color >> 16) & 255) * a) >> 8);
+    mut g: i32 = ((dst >> 8) & 255) + ((((color >> 8) & 255) * a) >> 8);
+    mut b: i32 = (dst & 255) + (((color & 255) * a) >> 8);
+    if (r > 255) { r = 255; }
+    if (g > 255) { g = 255; }
+    if (b > 255) { b = 255; }
+    let out: i32 = (255 << 24) | (r << 16) | (g << 8) | b;
+    sp_canvas_set_pixel(ce, x, y, out);
+}
+
+fn sp_canvas_present(ce: SpCanvas): void {
+    if (!ce.is_valid || ce.owns_pixels) { return; }
+    unsafe {
+        if ((ce.handle as i64) != (0 as i64)) {
+            sph_canvas_present(ce.handle);
+        }
+    }
+}
+
+fn sp_canvas_fill_rect(ce: SpCanvas, x: i32, y: i32, w: i32, h: i32, color: i32): void {
+    if (!ce.is_valid || w <= 0 || h <= 0) { return; }
+    let a: i32 = (color >> 24) & 255;
+    if (a < 255) {
+        if (a <= 0) { return; }
+        mut x0: i32 = x; if (x0 < 0) { x0 = 0; }
+        mut y0: i32 = y; if (y0 < 0) { y0 = 0; }
+        mut x1: i32 = x + w; if (x1 > ce.width) { x1 = ce.width; }
+        mut y1: i32 = y + h; if (y1 > ce.height) { y1 = ce.height; }
+        mut ry: i32 = y0;
+        while (ry < y1) {
+            mut rx: i32 = x0;
+            while (rx < x1) {
+                sp_canvas_blend_pixel(ce, rx, ry, color);
+                rx = rx + 1;
+            }
+            ry = ry + 1;
+        }
+        return;
+    }
+
+    mut x0: i32 = x; if (x0 < 0) { x0 = 0; }
+    mut y0: i32 = y; if (y0 < 0) { y0 = 0; }
+    mut x1: i32 = x + w; if (x1 > ce.width) { x1 = ce.width; }
+    mut y1: i32 = y + h; if (y1 > ce.height) { y1 = ce.height; }
+    if (x0 >= x1 || y0 >= y1) { return; }
+
+    let cvec = i32x4::splat(color);
+    mut row: i32 = y0;
+    unsafe {
+        while (row < y1) {
+            let row_base: i64 = (ce.pixels as i64) + (((row * ce.width + x0) as i64) * (4 as i64));
+            let span: i32 = x1 - x0;
+            mut col: i32 = 0;
+            while ((col + 4) <= span) {
+                let ptr: *i32 = (row_base + ((col * 4) as i64)) as *i32;
+                i32x4::store(ptr, cvec);
+                col = col + 4;
+            }
+            while (col < span) {
+                let ptr: *i32 = (row_base + ((col * 4) as i64)) as *i32;
+                *ptr = color;
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+    }
+}
+
+fn sp_canvas_draw_rect(ce: SpCanvas, x: i32, y: i32, w: i32, h: i32, color: i32): void {
+    if (!ce.is_valid || w <= 0 || h <= 0) { return; }
+    sp_canvas_fill_rect(ce, x, y, w, 1, color);
+    sp_canvas_fill_rect(ce, x, y + h - 1, w, 1, color);
+    sp_canvas_fill_rect(ce, x, y, 1, h, color);
+    sp_canvas_fill_rect(ce, x + w - 1, y, 1, h, color);
+}
+
+fn sp_canvas_draw_line(ce: SpCanvas, x0: i32, y0: i32, x1: i32, y1: i32, color: i32): void {
+    mut x: i32 = x0;
+    mut y: i32 = y0;
+    mut dx: i32 = x1 - x0;
+    if (dx < 0) { dx = -dx; }
+    mut dy: i32 = y1 - y0;
+    if (dy < 0) { dy = -dy; }
+    mut sx: i32 = -1;
+    if (x0 < x1) { sx = 1; }
+    mut sy: i32 = -1;
+    if (y0 < y1) { sy = 1; }
+    mut err: i32 = dx - dy;
+
+    mut done: bool = false;
+    while (!done) {
+        sp_canvas_set_pixel(ce, x, y, color);
+        if (x == x1 && y == y1) {
+            done = true;
+        } else {
+            let e2: i32 = 2 * err;
+            if (e2 > -dy) {
+                err = err - dy;
+                x = x + sx;
+            }
+            if (e2 < dx) {
+                err = err + dx;
+                y = y + sy;
+            }
+        }
+    }
+}
+
+fn sp_canvas_draw_circle(ce: SpCanvas, cx: i32, cy: i32, r: i32, color: i32): void {
+    mut x: i32 = 0;
+    mut y: i32 = r;
+    mut d: i32 = 3 - 2 * r;
+    while (y >= x) {
+        sp_canvas_set_pixel(ce, cx + x, cy + y, color);
+        sp_canvas_set_pixel(ce, cx - x, cy + y, color);
+        sp_canvas_set_pixel(ce, cx + x, cy - y, color);
+        sp_canvas_set_pixel(ce, cx - x, cy - y, color);
+        sp_canvas_set_pixel(ce, cx + y, cy + x, color);
+        sp_canvas_set_pixel(ce, cx - y, cy + x, color);
+        sp_canvas_set_pixel(ce, cx + y, cy - x, color);
+        sp_canvas_set_pixel(ce, cx - y, cy - x, color);
+        if (d < 0) {
+            d = d + 4 * x + 6;
+        } else {
+            d = d + 4 * (x - y) + 10;
+            y = y - 1;
+        }
+        x = x + 1;
+    }
+}
+
+fn sp_canvas_fill_circle(ce: SpCanvas, cx: i32, cy: i32, r: i32, color: i32): void {
+    mut dy: i32 = -r;
+    while (dy <= r) {
+        mut dx: i32 = -r;
+        while (dx <= r) {
+            if (dx * dx + dy * dy <= r * r) {
+                sp_canvas_set_pixel(ce, cx + dx, cy + dy, color);
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+// present moved above
+
+// ----------------------------------------------------------------------------
+// Embedded 5x7 Bitmap Font Rasterizer (Zero Heap Allocations)
+// ----------------------------------------------------------------------------
+
+fn sp_font_glyph_row(c: i32, row: i32): i32 {
+    if (c == 48) { // '0'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1 || row == 5) { return 17; }
+        if (row == 2) { return 19; }
+        if (row == 3) { return 21; }
+        if (row == 4) { return 25; }
+        return 0;
+    }
+    if (c == 49) { // '1'
+        if (row == 0) { return 4; }
+        if (row == 1) { return 12; }
+        if (row == 6) { return 31; }
+        return 4;
+    }
+    if (c == 50) { // '2'
+        if (row == 0) { return 14; }
+        if (row == 1) { return 17; }
+        if (row == 2) { return 1; }
+        if (row == 3) { return 6; }
+        if (row == 4) { return 8; }
+        if (row == 5) { return 16; }
+        if (row == 6) { return 31; }
+        return 0;
+    }
+    if (c == 51) { // '3'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1 || row == 5) { return 17; }
+        if (row == 2) { return 1; }
+        if (row == 3) { return 6; }
+        if (row == 4) { return 1; }
+        return 0;
+    }
+    if (c == 52) { // '4'
+        if (row == 0) { return 2; }
+        if (row == 1) { return 6; }
+        if (row == 2) { return 10; }
+        if (row == 3) { return 18; }
+        if (row == 4) { return 31; }
+        if (row == 5 || row == 6) { return 2; }
+        return 0;
+    }
+    if (c == 53) { // '5'
+        if (row == 0 || row == 6) { return 31; }
+        if (row == 1) { return 16; }
+        if (row == 2) { return 30; }
+        if (row == 3 || row == 4) { return 1; }
+        if (row == 5) { return 17; }
+        return 0;
+    }
+    if (c == 54) { // '6'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1) { return 17; }
+        if (row == 2) { return 16; }
+        if (row == 3) { return 30; }
+        if (row == 4 || row == 5) { return 17; }
+        return 0;
+    }
+    if (c == 55) { // '7'
+        if (row == 0) { return 31; }
+        if (row == 1) { return 1; }
+        if (row == 2) { return 2; }
+        if (row == 3) { return 4; }
+        if (row == 4) { return 8; }
+        if (row == 5 || row == 6) { return 8; }
+        return 0;
+    }
+    if (c == 56) { // '8'
+        if (row == 0 || row == 3 || row == 6) { return 14; }
+        if (row == 1 || row == 2 || row == 4 || row == 5) { return 17; }
+        return 0;
+    }
+    if (c == 57) { // '9'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1 || row == 2) { return 17; }
+        if (row == 3) { return 15; }
+        if (row == 4) { return 1; }
+        if (row == 5) { return 17; }
+        return 0;
+    }
+    if (c == 65) { // 'A'
+        if (row == 0) { return 14; }
+        if (row == 1 || row == 2) { return 17; }
+        if (row == 3) { return 31; }
+        if (row >= 4) { return 17; }
+        return 0;
+    }
+    if (c == 66) { // 'B'
+        if (row == 0 || row == 3 || row == 6) { return 30; }
+        return 17;
+    }
+    if (c == 67) { // 'C'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1 || row == 5) { return 17; }
+        return 16;
+    }
+    if (c == 68) { // 'D'
+        if (row == 0 || row == 6) { return 30; }
+        return 17;
+    }
+    if (c == 69) { // 'E'
+        if (row == 0 || row == 6) { return 31; }
+        if (row == 3) { return 30; }
+        return 16;
+    }
+    if (c == 70) { // 'F'
+        if (row == 0) { return 31; }
+        if (row == 3) { return 30; }
+        return 16;
+    }
+    if (c == 71) { // 'G'
+        if (row == 0 || row == 6) { return 14; }
+        if (row == 1) { return 17; }
+        if (row == 2) { return 16; }
+        if (row == 3) { return 23; }
+        if (row == 4 || row == 5) { return 17; }
+        return 0;
+    }
+    if (c == 72) { // 'H'
+        if (row == 3) { return 31; }
+        return 17;
+    }
+    if (c == 73) { // 'I'
+        if (row == 0 || row == 6) { return 31; }
+        return 4;
+    }
+    if (c == 74) { // 'J'
+        if (row == 0) { return 31; }
+        if (row <= 4) { return 2; }
+        if (row == 5) { return 18; }
+        if (row == 6) { return 12; }
+        return 0;
+    }
+    if (c == 75) { // 'K'
+        if (row == 0 || row == 6) { return 17; }
+        if (row == 1 || row == 5) { return 18; }
+        if (row == 2 || row == 4) { return 20; }
+        if (row == 3) { return 24; }
+        return 0;
+    }
+    if (c == 76) { // 'L'
+        if (row == 6) { return 31; }
+        return 16;
+    }
+    if (c == 77) { // 'M'
+        if (row == 0) { return 17; }
+        if (row == 1) { return 27; }
+        if (row == 2) { return 21; }
+        return 17;
+    }
+    if (c == 78) { // 'N'
+        if (row == 0 || row == 6) { return 17; }
+        if (row == 1) { return 25; }
+        if (row == 2) { return 21; }
+        if (row == 3) { return 19; }
+        return 17;
+    }
+    if (c == 79) { // 'O'
+        if (row == 0 || row == 6) { return 14; }
+        return 17;
+    }
+    if (c == 80) { // 'P'
+        if (row == 0 || row == 3) { return 30; }
+        if (row == 1 || row == 2) { return 17; }
+        return 16;
+    }
+    if (c == 81) { // 'Q'
+        if (row == 0) { return 14; }
+        if (row == 5) { return 19; }
+        if (row == 6) { return 13; }
+        return 17;
+    }
+    if (c == 82) { // 'R'
+        if (row == 0 || row == 3) { return 30; }
+        if (row == 1 || row == 2) { return 17; }
+        if (row == 4) { return 20; }
+        if (row == 5) { return 18; }
+        if (row == 6) { return 17; }
+        return 0;
+    }
+    if (c == 83) { // 'S'
+        if (row == 0 || row == 3 || row == 6) { return 14; }
+        if (row == 1 || row == 2) { return 16; }
+        if (row == 4 || row == 5) { return 1; }
+        return 0;
+    }
+    if (c == 84) { // 'T'
+        if (row == 0) { return 31; }
+        return 4;
+    }
+    if (c == 85) { // 'U'
+        if (row == 6) { return 14; }
+        return 17;
+    }
+    if (c == 86) { // 'V'
+        if (row <= 4) { return 17; }
+        if (row == 5) { return 10; }
+        if (row == 6) { return 4; }
+        return 0;
+    }
+    if (c == 87) { // 'W'
+        if (row <= 3) { return 17; }
+        if (row == 4) { return 21; }
+        if (row == 5) { return 27; }
+        if (row == 6) { return 17; }
+        return 0;
+    }
+    if (c == 88) { // 'X'
+        if (row == 0 || row == 6) { return 17; }
+        if (row == 1 || row == 5) { return 10; }
+        if (row == 2 || row == 4) { return 4; }
+        if (row == 3) { return 4; }
+        return 0;
+    }
+    if (c == 89) { // 'Y'
+        if (row == 0 || row == 1) { return 17; }
+        if (row == 2) { return 10; }
+        return 4;
+    }
+    if (c == 90) { // 'Z'
+        if (row == 0 || row == 6) { return 31; }
+        if (row == 1) { return 2; }
+        if (row == 2) { return 4; }
+        if (row == 3) { return 8; }
+        if (row == 4) { return 16; }
+        if (row == 5) { return 31; }
+        return 0;
+    }
+    if (c == 58) { // ':'
+        if (row == 2 || row == 4) { return 4; }
+        return 0;
+    }
+    if (c == 46) { // '.'
+        if (row == 6) { return 4; }
+        return 0;
+    }
+    if (c == 45) { // '-'
+        if (row == 3) { return 14; }
+        return 0;
+    }
+    if (c == 43) { // '+'
+        if (row == 1 || row == 5 || row == 2 || row == 4) { return 4; }
+        if (row == 3) { return 31; }
+        return 0;
+    }
+    if (c == 33) { // '!'
+        if (row <= 4 || row == 6) { return 4; }
+        return 0;
+    }
+    if (c == 63) { // '?'
+        if (row == 0) { return 14; }
+        if (row == 1) { return 17; }
+        if (row == 2) { return 1; }
+        if (row == 3) { return 6; }
+        if (row == 4 || row == 6) { return 4; }
+        return 0;
+    }
+    if (c == 47) { // '/'
+        if (row == 0) { return 1; }
+        if (row == 1) { return 2; }
+        if (row == 2 || row == 3) { return 4; }
+        if (row == 4) { return 8; }
+        if (row == 5 || row == 6) { return 16; }
+        return 0;
+    }
+    if (c == 91) { // '['
+        if (row == 0 || row == 6) { return 14; }
+        return 8;
+    }
+    if (c == 93) { // ']'
+        if (row == 0 || row == 6) { return 14; }
+        return 2;
+    }
+    if (c == 35) { // '#'
+        if (row == 1 || row == 5) { return 10; }
+        if (row == 2 || row == 4) { return 31; }
+        if (row == 3) { return 10; }
+        return 0;
+    }
+    return 0;
+}
+
+fn sp_canvas_draw_char(ce: SpCanvas, x: i32, y: i32, ascii: i32, color: i32, scale: i32): void {
+    mut code: i32 = ascii;
+    if (code >= 97 && code <= 122) {
+        code = code - 32;
+    }
+    mut row: i32 = 0;
+    while (row < 7) {
+        let mask: i32 = sp_font_glyph_row(code, row);
+        mut col: i32 = 0;
+        while (col < 5) {
+            let bit: i32 = (mask >> (4 - col)) & 1;
+            if (bit == 1) {
+                if (scale <= 1) {
+                    sp_canvas_set_pixel(ce, x + col, y + row, color);
+                } else {
+                    sp_canvas_fill_rect(ce, x + col * scale, y + row * scale, scale, scale, color);
+                }
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+}
+
+fn sp_canvas_draw_text(ce: SpCanvas, x: i32, y: i32, text: string, color: i32, scale: i32): void {
+    let len: i64 = sph_string_len(text);
+    mut i: i64 = 0 as i64;
+    mut cur_x: i32 = x;
+    let char_w: i32 = 6 * scale;
+    while (i < len) {
+        let code: i32 = sph_string_char_at(text, i);
+        sp_canvas_draw_char(ce, cur_x, y, code, color, scale);
+        cur_x = cur_x + char_w;
+        i = i + (1 as i64);
+    }
+}
+
+// Draws directly from a reusable SpFmtBuf with zero string allocation
+fn sp_canvas_draw_fmt_buf(ce: SpCanvas, x: i32, y: i32, buf: SpFmtBuf, color: i32, scale: i32): void {
+    mut i: i64 = 0 as i64;
+    mut cur_x: i32 = x;
+    let char_w: i32 = 6 * scale;
+    while (i < buf.len) {
+        let code: i32 = sp_fmt_get_u8(buf, i);
+        sp_canvas_draw_char(ce, cur_x, y, code, color, scale);
+        cur_x = cur_x + char_w;
+        i = i + (1 as i64);
+    }
+}
+

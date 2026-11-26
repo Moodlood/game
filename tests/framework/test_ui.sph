@@ -1,0 +1,165 @@
+<?php
+
+// ============================================================================
+// Phase 8 Test: User Interface Framework (v0.5.1)
+// Tests: 9-point/stretch anchors, DPI scaling, HBox/VBox/Grid layout,
+// mouse hit-test & z-order, bubbling click/change events, Slider/Checkbox/
+// Dropdown/ScrollContainer/TextInput/Focus/Tweens, screen-space render, 0 leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+class UiEvRec implements SpEventListener {
+    clicks: i32;
+    changes: i32;
+    fn on_event(ev: SpEvent): bool {
+        if (ev.type_id == sp_ev_ui_click()) { this.clicks = this.clicks + 1; }
+        else if (ev.type_id == sp_ev_ui_change()) { this.changes = this.changes + 1; }
+        return false;
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    mut rec = new UiEvRec();
+    rec.clicks = 0;
+    rec.changes = 0;
+    mut bus: SpEventBus = sp_event_bus_create(64, 16);
+    sp_event_subscribe(bus, sp_ev_ui_click(), rec);
+    sp_event_subscribe(bus, sp_ev_ui_change(), rec);
+
+    let ui: *SpUiContext = sp_ui_ctx_create(64, 800.0 as f32, 600.0 as f32);
+    unsafe {
+        (*ui).event_bus = &bus;
+    }
+    let root_id: SpUiId = sp_ui_root_id(ui);
+    sp_ui_set_screen_size(ui, 1600.0 as f32, 1200.0 as f32); // 2x DPI scale
+    sph_file_write("bin/tests/dbg.txt", "t3_before_vbox");
+
+    // 1. Anchors + VBox + Button + Checkbox + Slider + TextInput + Scroll
+    let vbox: SpUiId = sp_ui_create_widget(ui, sp_ui_vbox(), root_id);
+    sph_file_write("bin/tests/dbg.txt", "t4_after_vbox");
+    unsafe {
+        let vp: *SpUiNode = sp_ui_get_node(ui, vbox);
+        (*vp).anchor = sp_anchor_mc();
+        (*vp).w = 200.0 as f32;
+        (*vp).h = 300.0 as f32;
+        (*vp).spacing = 10.0 as f32;
+        (*vp).pad_l = 10.0 as f32;
+        (*vp).pad_t = 10.0 as f32;
+    }
+
+    let btn: SpUiId = sp_ui_create_widget(ui, sp_ui_button(), vbox);
+    sp_ui_set_text(ui, btn, "Play");
+    sp_ui_set_tooltip(ui, btn, "Start Game");
+
+    let chk: SpUiId = sp_ui_create_widget(ui, sp_ui_checkbox(), vbox);
+    let sld: SpUiId = sp_ui_create_widget(ui, sp_ui_slider(), vbox);
+    let tinp: SpUiId = sp_ui_create_widget(ui, sp_ui_textinput(), vbox);
+    let prog: SpUiId = sp_ui_create_widget(ui, sp_ui_progress(), vbox);
+    let drop: SpUiId = sp_ui_create_widget(ui, sp_ui_dropdown(), vbox);
+    unsafe {
+        (*sp_ui_get_node(ui, prog)).value = 0.5 as f32;
+        (*sp_ui_get_node(ui, drop)).option_count = 3;
+    }
+
+    sp_ui_layout_solve(ui);
+    unsafe {
+        let vp: *SpUiNode = sp_ui_get_node(ui, vbox);
+        let bp: *SpUiNode = sp_ui_get_node(ui, btn);
+        let cp: *SpUiNode = sp_ui_get_node(ui, chk);
+        // 2x DPI -> vbox w=400, h=600 centered in 1600x1200 -> calc_x=600, calc_y=300
+        assert_true(sp_approx_eq((*vp).calc_x, 600.0 as f32, 0.1 as f32), "FAIL: UI anchor center X", fails);
+        assert_true(sp_approx_eq((*bp).calc_x, 610.0 as f32, 0.1 as f32), "FAIL: VBox child X", fails);
+        assert_true((*cp).calc_y > (*bp).calc_y + (*bp).calc_h, "FAIL: VBox stacking Y", fails);
+    }
+
+    // 2. Mouse Hit-Test, Click Bubbling, Checkbox, Slider Drag
+    unsafe {
+        let bp: *SpUiNode = sp_ui_get_node(ui, btn);
+        let mx: f32 = (*bp).calc_x + (10.0 as f32);
+        let my: f32 = (*bp).calc_y + (10.0 as f32);
+        mut ms1 = SpUiMouseState { x: mx, y: my, down: true, prev_down: false, wheel_dy: 0.0 as f32, dt: 0.016 as f32 };
+        sp_ui_process_mouse(ui, &ms1);
+        mut ms2 = SpUiMouseState { x: mx, y: my, down: false, prev_down: true, wheel_dy: 0.0 as f32, dt: 0.016 as f32 };
+        sp_ui_process_mouse(ui, &ms2);
+        sp_event_dispatch_queued(bus);
+        assert_true(rec.clicks >= 1 && (*bp).handled_click, "FAIL: UI button click/event", fails);
+
+        let cp: *SpUiNode = sp_ui_get_node(ui, chk);
+        let cx: f32 = (*cp).calc_x + (5.0 as f32);
+        let cy: f32 = (*cp).calc_y + (5.0 as f32);
+        mut ms3 = SpUiMouseState { x: cx, y: cy, down: true, prev_down: false, wheel_dy: 0.0 as f32, dt: 0.016 as f32 };
+        sp_ui_process_mouse(ui, &ms3);
+        mut ms4 = SpUiMouseState { x: cx, y: cy, down: false, prev_down: true, wheel_dy: 0.0 as f32, dt: 0.016 as f32 };
+        sp_ui_process_mouse(ui, &ms4);
+        sp_event_dispatch_queued(bus);
+        assert_true((*cp).checked && rec.changes >= 1, "FAIL: UI checkbox toggle", fails);
+
+        let sp_nd: *SpUiNode = sp_ui_get_node(ui, sld);
+        let sx: f32 = (*sp_nd).calc_x + (*sp_nd).calc_w * (0.75 as f32);
+        let sy: f32 = (*sp_nd).calc_y + (5.0 as f32);
+        mut ms5 = SpUiMouseState { x: sx, y: sy, down: true, prev_down: false, wheel_dy: 0.0 as f32, dt: 0.016 as f32 };
+        sp_ui_process_mouse(ui, &ms5);
+        assert_true((*sp_nd).value > (0.7 as f32), "FAIL: UI slider drag", fails);
+    }
+
+    // 3. Focus Ring & TextInput Editing
+    let f1: SpUiId = sp_ui_focus_next(ui, 1);
+    assert_true(f1.index > 0, "FAIL: UI focus_next", fails);
+    sp_ui_text_insert_char(ui, tinp, 72); // 'H'
+    sp_ui_text_insert_char(ui, tinp, 105); // 'i'
+    sp_ui_text_insert_char(ui, tinp, 33); // '!'
+    sp_ui_text_backspace(ui, tinp);
+    unsafe {
+        let tp: *SpUiNode = sp_ui_get_node(ui, tinp);
+        assert_true((*tp).text_len == 2 && (*tp).cursor_pos == 2, "FAIL: UI TextInput edit", fails);
+    }
+
+    // 4. Tweens & Screen-Space Headless Render via SpCanvasBackend
+    sp_ui_start_tween(ui, btn, -20.0 as f32, 0.0 as f32, 0.2 as f32, 1);
+    sp_ui_update_tweens(ui, 0.25 as f32);
+    unsafe {
+        assert_true(sp_approx_eq((*sp_ui_get_node(ui, btn)).tween_alpha, 1.0 as f32, 0.01 as f32), "FAIL: UI tween finish", fails);
+    }
+
+    mut cvs: SpCanvas = sp_canvas_create_offscreen(800, 600);
+    mut tmgr: SpTextureManager = sp_tex_mgr_create(16);
+    mut cback = new SpCanvasBackend();
+    cback.state = sp_canvas_state_create(&cvs, &tmgr, 800, 600);
+    cback.begin_frame(-16777216);
+    sp_ui_render(ui, cback);
+    cback.end_frame();
+    mut rstats: SpRenderStats = sp_render_stats_zero(sp_backend_kind_software());
+    cback.get_stats(&rstats);
+    assert_true(rstats.quads_submitted >= 5, "FAIL: UI render submitted too few quads", fails);
+    sp_canvas_state_destroy(cback.state);
+    sp_tex_mgr_destroy(tmgr);
+    sp_canvas_destroy(cvs);
+
+    sp_ui_ctx_destroy(ui);
+    sp_event_bus_destroy(bus);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_ui!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_ui (anchors, DPI, VBox, hit-test/bubble, slider/chk/text, tweens, render, zero leaks)");
+    return 0;
+}

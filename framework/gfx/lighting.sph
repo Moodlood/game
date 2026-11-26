@@ -1,0 +1,639 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Framework-Owned 2D Radial Lighting Pass
+// Pure SantientPHP SIMD (f32x4) + scalar fallback with explicit buffer ownership.
+// Eliminates hidden static globals inside libsph_gui.a.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/simd.sph";
+import "../world/tile_grid.sph";
+import "canvas.sph";
+import "texture.sph";
+
+struct SpLight2D {
+    x: f32,
+    y: f32,
+    radius: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    intensity: f32,
+}
+
+struct SpLightmap {
+    width: i32,
+    height: i32,
+    total_pixels: i32,
+    r_buf: *f32,
+    g_buf: *f32,
+    b_buf: *f32,
+}
+
+fn sp_lightmap_create(width: i32, height: i32): SpLightmap {
+    let total: i32 = width * height;
+    let bytes: i64 = (total as i64) * (4 as i64);
+    unsafe {
+        return SpLightmap {
+            width: width,
+            height: height,
+            total_pixels: total,
+            r_buf: sph_alloc(bytes) as *f32,
+            g_buf: sph_alloc(bytes) as *f32,
+            b_buf: sph_alloc(bytes) as *f32,
+        };
+    }
+}
+
+fn sp_lightmap_destroy(&lm: SpLightmap): void {
+    unsafe {
+        if ((lm.r_buf as i64) != (0 as i64)) { sph_free(lm.r_buf as *void); lm.r_buf = 0 as *f32; }
+        if ((lm.g_buf as i64) != (0 as i64)) { sph_free(lm.g_buf as *void); lm.g_buf = 0 as *f32; }
+        if ((lm.b_buf as i64) != (0 as i64)) { sph_free(lm.b_buf as *void); lm.b_buf = 0 as *f32; }
+    }
+    lm.total_pixels = 0;
+}
+
+fn sp_lightmap_clear(lm: SpLightmap, amb_r: f32, amb_g: f32, amb_b: f32): void {
+    let vr = f32x4::splat(amb_r);
+    let vg = f32x4::splat(amb_g);
+    let vb = f32x4::splat(amb_b);
+    mut i: i32 = 0;
+    unsafe {
+        while ((i + 4) <= lm.total_pixels) {
+            let off: i64 = (i * 4) as i64;
+            f32x4::store(((lm.r_buf as i64) + off) as *f32, vr);
+            f32x4::store(((lm.g_buf as i64) + off) as *f32, vg);
+            f32x4::store(((lm.b_buf as i64) + off) as *f32, vb);
+            i = i + 4;
+        }
+        while (i < lm.total_pixels) {
+            let off: i64 = (i * 4) as i64;
+            *(((lm.r_buf as i64) + off) as *f32) = amb_r;
+            *(((lm.g_buf as i64) + off) as *f32) = amb_g;
+            *(((lm.b_buf as i64) + off) as *f32) = amb_b;
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_light_clamp_min0(v: f32): i32 {
+    if (v <= (0.0 as f32)) { return 0; }
+    return v as i32;
+}
+
+fn sp_lightmap_accumulate_simd(lm: SpLightmap, light: SpLight2D): void {
+    if (light.radius <= (0.0 as f32)) { return; }
+    let rad: f32 = light.radius;
+    mut min_x: i32 = sp_light_clamp_min0(light.x - rad);
+    mut max_x: i32 = sp_light_clamp_min0(light.x + rad + (1.0 as f32));
+    mut min_y: i32 = sp_light_clamp_min0(light.y - rad);
+    mut max_y: i32 = sp_light_clamp_min0(light.y + rad + (1.0 as f32));
+
+    if (min_x < 0) { min_x = 0; }
+    if (max_x > lm.width) { max_x = lm.width; }
+    if (min_y < 0) { min_y = 0; }
+    if (max_y > lm.height) { max_y = lm.height; }
+
+    let rad_sq: f32 = rad * rad;
+    let inv_rad_sq: f32 = (1.0 as f32) / rad_sq;
+    let v_lx = f32x4::splat(light.x);
+    let v_inv_r2 = f32x4::splat(inv_rad_sq);
+    let v_int = f32x4::splat(light.intensity);
+    let v_one = f32x4::splat(1.0 as f32);
+    let v_zero = f32x4::zero();
+    let v_lr = f32x4::splat(light.r);
+    let v_lg = f32x4::splat(light.g);
+    let v_lb = f32x4::splat(light.b);
+    let v_step = f32x4(0.0 as f32, 1.0 as f32, 2.0 as f32, 3.0 as f32);
+
+    mut y: i32 = min_y;
+    unsafe {
+        while (y < max_y) {
+            let dy: f32 = (y as f32) - light.y;
+            let v_dy2 = f32x4::splat(dy * dy);
+            let row_base: i32 = y * lm.width;
+            mut x: i32 = min_x;
+
+            while ((x + 4) <= max_x) {
+                let v_px = f32x4::splat(x as f32) + v_step;
+                let v_dx = v_px - v_lx;
+                let v_d2 = (v_dx * v_dx) + v_dy2;
+                let v_att = ((v_one - (v_d2 * v_inv_r2)) * v_int).max(v_zero);
+
+                let off: i64 = ((row_base + x) * 4) as i64;
+                let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+
+                f32x4::store(rp, f32x4::load(rp) + (v_lr * v_att));
+                f32x4::store(gp, f32x4::load(gp) + (v_lg * v_att));
+                f32x4::store(bp, f32x4::load(bp) + (v_lb * v_att));
+                x = x + 4;
+            }
+            while (x < max_x) {
+                let dx: f32 = (x as f32) - light.x;
+                let d2: f32 = dx * dx + dy * dy;
+                if (d2 < rad_sq) {
+                    let att: f32 = ((1.0 as f32) - d2 * inv_rad_sq) * light.intensity;
+                    let off: i64 = ((row_base + x) * 4) as i64;
+                    let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                    let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                    let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+                    *rp = (*rp) + light.r * att;
+                    *gp = (*gp) + light.g * att;
+                    *bp = (*bp) + light.b * att;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+fn sp_lightmap_apply_to_canvas(lm: SpLightmap, ce: SpCanvas): void {
+    if (!ce.is_valid || lm.total_pixels != (ce.width * ce.height)) { return; }
+    mut i: i32 = 0;
+    unsafe {
+        while (i < lm.total_pixels) {
+            let off: i64 = (i * 4) as i64;
+            let p_ptr: *i32 = ((ce.pixels as i64) + off) as *i32;
+            let px: i32 = *p_ptr;
+
+            mut lr: f32 = *(((lm.r_buf as i64) + off) as *f32);
+            mut lg: f32 = *(((lm.g_buf as i64) + off) as *f32);
+            mut lb: f32 = *(((lm.b_buf as i64) + off) as *f32);
+            if (lr > (1.0 as f32)) { lr = 1.0 as f32; }
+            if (lg > (1.0 as f32)) { lg = 1.0 as f32; }
+            if (lb > (1.0 as f32)) { lb = 1.0 as f32; }
+
+            let r: i32 = (((px >> 16) & 255) as f32 * lr) as i32;
+            let g: i32 = (((px >> 8) & 255) as f32 * lg) as i32;
+            let b: i32 = ((px & 255) as f32 * lb) as i32;
+            *p_ptr = (px & (-16777216)) | (r << 16) | (g << 8) | b;
+            i = i + 1;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Phase 3 Extensions: Scalar Parity, Attenuation Curves, Directional Lights,
+// Grid Raycast Shadow Occlusion & SIMD Normal-Map Dot Product Pass
+// ----------------------------------------------------------------------------
+
+fn sp_light_point(): i32       { return 0; }
+fn sp_light_radial(): i32      { return 1; }
+fn sp_light_directional(): i32 { return 2; }
+
+fn sp_atten_linear(): i32      { return 0; }
+fn sp_atten_quadratic(): i32   { return 1; }
+fn sp_atten_smooth(): i32      { return 2; }
+
+struct SpLight2DEx {
+    kind: i32,
+    x: f32,
+    y: f32,
+    dir_x: f32,
+    dir_y: f32,
+    radius: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    intensity: f32,
+    attenuation_kind: i32,
+    layer_mask: i32,
+    cast_shadows: bool,
+}
+
+fn sp_light_ex_point(x: f32, y: f32, radius: f32, intensity: f32): SpLight2DEx {
+    return SpLight2DEx {
+        kind: sp_light_point(),
+        x: x, y: y,
+        dir_x: 0.0 as f32, dir_y: 1.0 as f32,
+        radius: radius, r: 1.0 as f32, g: 1.0 as f32, b: 1.0 as f32,
+        intensity: intensity,
+        attenuation_kind: sp_atten_quadratic(),
+        layer_mask: -1,
+        cast_shadows: false,
+    };
+}
+
+// Scalar parity version of sp_lightmap_accumulate_simd for validation & benchmarks
+fn sp_lightmap_accumulate_scalar(lm: SpLightmap, light: SpLight2D): void {
+    if (light.radius <= (0.0 as f32)) { return; }
+    let rad: f32 = light.radius;
+    mut min_x: i32 = sp_light_clamp_min0(light.x - rad);
+    mut max_x: i32 = sp_light_clamp_min0(light.x + rad + (1.0 as f32));
+    mut min_y: i32 = sp_light_clamp_min0(light.y - rad);
+    mut max_y: i32 = sp_light_clamp_min0(light.y + rad + (1.0 as f32));
+
+    if (min_x < 0) { min_x = 0; }
+    if (max_x > lm.width) { max_x = lm.width; }
+    if (min_y < 0) { min_y = 0; }
+    if (max_y > lm.height) { max_y = lm.height; }
+
+    let rad_sq: f32 = rad * rad;
+    let inv_rad_sq: f32 = (1.0 as f32) / rad_sq;
+    mut y: i32 = min_y;
+    unsafe {
+        while (y < max_y) {
+            let dy: f32 = (y as f32) - light.y;
+            let dy2: f32 = dy * dy;
+            let row_base: i32 = y * lm.width;
+            mut x: i32 = min_x;
+            while (x < max_x) {
+                let dx: f32 = (x as f32) - light.x;
+                let d2: f32 = dx * dx + dy2;
+                if (d2 < rad_sq) {
+                    let att: f32 = ((1.0 as f32) - (d2 * inv_rad_sq)) * light.intensity;
+                    if (att > (0.0 as f32)) {
+                        let off: i64 = ((row_base + x) * 4) as i64;
+                        let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                        let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                        let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+                        *rp = (*rp) + light.r * att;
+                        *gp = (*gp) + light.g * att;
+                        *bp = (*bp) + light.b * att;
+                    }
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+fn sp_light_eval_attenuation(light: SpLight2DEx, d2: f32): f32 {
+    let rad: f32 = light.radius;
+    let rad_sq: f32 = rad * rad;
+    if (d2 >= rad_sq) { return 0.0 as f32; }
+    if (light.attenuation_kind == sp_atten_linear()) {
+        let d: f32 = sp_sqrt(d2);
+        return sp_clamp01((1.0 as f32) - (d / rad)) * light.intensity;
+    }
+    if (light.attenuation_kind == sp_atten_smooth()) {
+        let t: f32 = sp_clamp01((1.0 as f32) - (d2 / rad_sq));
+        return (t * t * ((3.0 as f32) - (2.0 as f32) * t)) * light.intensity;
+    }
+    return sp_clamp01((1.0 as f32) - (d2 / rad_sq)) * light.intensity;
+}
+
+fn sp_lightmap_accumulate_ex(lm: SpLightmap, light: SpLight2DEx, layer_mask: i32): void {
+    if ((light.layer_mask & layer_mask) == 0) { return; }
+    if (light.kind == sp_light_directional()) {
+        let dr: f32 = light.r * light.intensity;
+        let dg: f32 = light.g * light.intensity;
+        let db: f32 = light.b * light.intensity;
+        let vr = f32x4::splat(dr);
+        let vg = f32x4::splat(dg);
+        let vb = f32x4::splat(db);
+        mut i: i32 = 0;
+        unsafe {
+            while ((i + 4) <= lm.total_pixels) {
+                let off: i64 = (i * 4) as i64;
+                let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+                f32x4::store(rp, f32x4::load(rp) + vr);
+                f32x4::store(gp, f32x4::load(gp) + vg);
+                f32x4::store(bp, f32x4::load(bp) + vb);
+                i = i + 4;
+            }
+            while (i < lm.total_pixels) {
+                let off: i64 = (i * 4) as i64;
+                let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+                *rp = (*rp) + dr;
+                *gp = (*gp) + dg;
+                *bp = (*bp) + db;
+                i = i + 1;
+            }
+        }
+        return;
+    }
+
+    if (light.attenuation_kind == sp_atten_quadratic()) {
+        let simple = SpLight2D {
+            x: light.x, y: light.y, radius: light.radius,
+            r: light.r, g: light.g, b: light.b, intensity: light.intensity,
+        };
+        sp_lightmap_accumulate_simd(lm, simple);
+        return;
+    }
+
+    if (light.radius <= (0.0 as f32)) { return; }
+    let rad: f32 = light.radius;
+    mut min_x: i32 = sp_light_clamp_min0(light.x - rad);
+    mut max_x: i32 = sp_light_clamp_min0(light.x + rad + (1.0 as f32));
+    mut min_y: i32 = sp_light_clamp_min0(light.y - rad);
+    mut max_y: i32 = sp_light_clamp_min0(light.y + rad + (1.0 as f32));
+    if (min_x < 0) { min_x = 0; }
+    if (max_x > lm.width) { max_x = lm.width; }
+    if (min_y < 0) { min_y = 0; }
+    if (max_y > lm.height) { max_y = lm.height; }
+
+    let rad_sq: f32 = rad * rad;
+    mut y: i32 = min_y;
+    unsafe {
+        while (y < max_y) {
+            let dy: f32 = (y as f32) - light.y;
+            let row_base: i32 = y * lm.width;
+            mut x: i32 = min_x;
+            while (x < max_x) {
+                let dx: f32 = (x as f32) - light.x;
+                let d2: f32 = dx * dx + dy * dy;
+                if (d2 < rad_sq) {
+                    let att: f32 = sp_light_eval_attenuation(light, d2);
+                    if (att > (0.0 as f32)) {
+                        let off: i64 = ((row_base + x) * 4) as i64;
+                        let rp: *f32 = ((lm.r_buf as i64) + off) as *f32;
+                        let gp: *f32 = ((lm.g_buf as i64) + off) as *f32;
+                        let bp: *f32 = ((lm.b_buf as i64) + off) as *f32;
+                        *rp = (*rp) + light.r * att;
+                        *gp = (*gp) + light.g * att;
+                        *bp = (*bp) + light.b * att;
+                    }
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+// Raycast grid shadow visibility check between light (lx, ly) and pixel (px, py)
+struct SpLightRay {
+    lx: f32,
+    ly: f32,
+    px: f32,
+    py: f32,
+}
+
+struct SpOcclusionGrid {
+    grid: *SpTileGrid,
+    solid_min: i32,
+    solid_max: i32,
+    layer_mask: i32,
+}
+
+struct SpNormalSurface {
+    tex: *SpTexture,
+    x: i32,
+    y: i32,
+}
+
+fn sp_light_ray_visible(occ: *SpOcclusionGrid, ray: *SpLightRay): bool {
+    unsafe {
+        if ((occ as i64) == (0 as i64) || (ray as i64) == (0 as i64) || ((*occ).grid as i64) == (0 as i64)) {
+            return true;
+        }
+        let g: *SpTileGrid = (*occ).grid;
+        let ts: i32 = (*g).tile_size;
+        let cols: i32 = (*g).cols;
+        let rows: i32 = (*g).rows;
+        let tiles: *i32 = (*g).tiles;
+
+        let dx: f32 = (*ray).px - (*ray).lx;
+        let dy: f32 = (*ray).py - (*ray).ly;
+        let dist: f32 = sp_sqrt(dx * dx + dy * dy);
+        let step_px: f32 = (ts as f32) * (0.5 as f32);
+        if (dist <= step_px) { return true; }
+        let steps: i32 = (dist / step_px) as i32;
+        if (steps <= 1) { return true; }
+        let inv_steps: f32 = (1.0 as f32) / (steps as f32);
+        let sx: f32 = dx * inv_steps;
+        let sy: f32 = dy * inv_steps;
+
+        mut cur_x: f32 = (*ray).lx + sx;
+        mut cur_y: f32 = (*ray).ly + sy;
+        mut i: i32 = 1;
+        while (i < steps) {
+            let col: i32 = (cur_x as i32) / ts;
+            let row: i32 = (cur_y as i32) / ts;
+            if (col >= 0 && col < cols && row >= 0 && row < rows) {
+                let tid: i32 = *(((tiles as i64) + (((row * cols + col) * 4) as i64)) as *i32);
+                if (tid >= (*occ).solid_min && tid <= (*occ).solid_max) {
+                    return false;
+                }
+            }
+            cur_x = cur_x + sx;
+            cur_y = cur_y + sy;
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+fn sp_lightmap_accumulate_occluded(lm: *SpLightmap, light: *SpLight2DEx, occ: *SpOcclusionGrid): void {
+    unsafe {
+        if ((lm as i64) == (0 as i64) || (light as i64) == (0 as i64) || (occ as i64) == (0 as i64)) { return; }
+        if (((*light).layer_mask & (*occ).layer_mask) == 0) { return; }
+        if ((*light).radius <= (0.0 as f32)) { return; }
+        let rad: f32 = (*light).radius;
+        let rad_sq: f32 = rad * rad;
+        let l_x: f32 = (*light).x;
+        let l_y: f32 = (*light).y;
+        let l_r: f32 = (*light).r;
+        let l_g: f32 = (*light).g;
+        let l_b: f32 = (*light).b;
+        let l_int: f32 = (*light).intensity;
+        let l_akind: i32 = (*light).attenuation_kind;
+        let do_shadow: bool = (*light).cast_shadows;
+
+        let lm_w: i32 = (*lm).width;
+        let lm_h: i32 = (*lm).height;
+        let r_buf: *f32 = (*lm).r_buf;
+        let g_buf: *f32 = (*lm).g_buf;
+        let b_buf: *f32 = (*lm).b_buf;
+
+        mut min_x: i32 = sp_light_clamp_min0(l_x - rad);
+        mut max_x: i32 = sp_light_clamp_min0(l_x + rad + (1.0 as f32));
+        mut min_y: i32 = sp_light_clamp_min0(l_y - rad);
+        mut max_y: i32 = sp_light_clamp_min0(l_y + rad + (1.0 as f32));
+        if (min_x < 0) { min_x = 0; }
+        if (max_x > lm_w) { max_x = lm_w; }
+        if (min_y < 0) { min_y = 0; }
+        if (max_y > lm_h) { max_y = lm_h; }
+
+        mut y: i32 = min_y;
+        while (y < max_y) {
+            let dy: f32 = (y as f32) - l_y;
+            let row_base: i32 = y * lm_w;
+            mut x: i32 = min_x;
+            while (x < max_x) {
+                let dx: f32 = (x as f32) - l_x;
+                let d2: f32 = dx * dx + dy * dy;
+                if (d2 < rad_sq) {
+                    mut vis: bool = true;
+                    if (do_shadow) {
+                        mut ray = SpLightRay { lx: l_x, ly: l_y, px: x as f32, py: y as f32 };
+                        vis = sp_light_ray_visible(occ, &ray);
+                    }
+                    if (vis) {
+                        mut att: f32 = sp_clamp01((1.0 as f32) - (d2 / rad_sq)) * l_int;
+                        if (l_akind == sp_atten_linear()) {
+                            att = sp_clamp01((1.0 as f32) - (sp_sqrt(d2) / rad)) * l_int;
+                        } else if (l_akind == sp_atten_smooth()) {
+                            let t: f32 = sp_clamp01((1.0 as f32) - (d2 / rad_sq));
+                            att = (t * t * ((3.0 as f32) - (2.0 as f32) * t)) * l_int;
+                        }
+                        if (att > (0.0 as f32)) {
+                            let off: i64 = ((row_base + x) * 4) as i64;
+                            let rp: *f32 = ((r_buf as i64) + off) as *f32;
+                            let gp: *f32 = ((g_buf as i64) + off) as *f32;
+                            let bp: *f32 = ((b_buf as i64) + off) as *f32;
+                            *rp = (*rp) + l_r * att;
+                            *gp = (*gp) + l_g * att;
+                            *bp = (*bp) + l_b * att;
+                        }
+                    }
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+// SIMD 4-pixel normal-mapped radial lighting pass (N dot L via f32x4)
+fn sp_lightmap_accumulate_normal_simd(lm: *SpLightmap, light: *SpLight2D, surf: *SpNormalSurface): void {
+    unsafe {
+        if ((lm as i64) == (0 as i64) || (light as i64) == (0 as i64) || (surf as i64) == (0 as i64)) { return; }
+        if (((*surf).tex as i64) == (0 as i64)) { return; }
+        let tp: *SpTexture = (*surf).tex;
+        let nw: i32 = (*tp).width;
+        let nh: i32 = (*tp).height;
+        let npix: *i32 = (*tp).pixels;
+        let l_rad: f32 = (*light).radius;
+        if (l_rad <= (0.0 as f32) || nw <= 0 || nh <= 0 || (npix as i64) == (0 as i64)) { return; }
+
+        let l_x: f32 = (*light).x;
+        let l_y: f32 = (*light).y;
+        let l_r: f32 = (*light).r;
+        let l_g: f32 = (*light).g;
+        let l_b: f32 = (*light).b;
+        let l_int: f32 = (*light).intensity;
+
+        let lm_w: i32 = (*lm).width;
+        let lm_h: i32 = (*lm).height;
+        let r_buf: *f32 = (*lm).r_buf;
+        let g_buf: *f32 = (*lm).g_buf;
+        let b_buf: *f32 = (*lm).b_buf;
+
+        let tex_x: i32 = (*surf).x;
+        let tex_y: i32 = (*surf).y;
+        mut min_x: i32 = sp_max_i32(0, tex_x);
+        mut max_x: i32 = sp_min_i32(lm_w, tex_x + nw);
+        mut min_y: i32 = sp_max_i32(0, tex_y);
+        mut max_y: i32 = sp_min_i32(lm_h, tex_y + nh);
+
+        let lmin_x: i32 = sp_light_clamp_min0(l_x - l_rad);
+        let lmax_x: i32 = sp_light_clamp_min0(l_x + l_rad + (1.0 as f32));
+        let lmin_y: i32 = sp_light_clamp_min0(l_y - l_rad);
+        let lmax_y: i32 = sp_light_clamp_min0(l_y + l_rad + (1.0 as f32));
+        if (lmin_x > min_x) { min_x = lmin_x; }
+        if (lmax_x < max_x) { max_x = lmax_x; }
+        if (lmin_y > min_y) { min_y = lmin_y; }
+        if (lmax_y < max_y) { max_y = lmax_y; }
+        if (min_x >= max_x || min_y >= max_y) { return; }
+
+        let rad_sq: f32 = l_rad * l_rad;
+        let inv_rad_sq: f32 = (1.0 as f32) / rad_sq;
+        let v_lx = f32x4::splat(l_x);
+        let v_inv_r2 = f32x4::splat(inv_rad_sq);
+        let v_int = f32x4::splat(l_int);
+        let v_one = f32x4::splat(1.0 as f32);
+        let v_zero = f32x4::zero();
+        let v_lz = f32x4::splat(24.0 as f32);
+        let v_lz2 = f32x4::splat(576.0 as f32);
+        let v_lr = f32x4::splat(l_r);
+        let v_lg = f32x4::splat(l_g);
+        let v_lb = f32x4::splat(l_b);
+        let v_step = f32x4(0.0 as f32, 1.0 as f32, 2.0 as f32, 3.0 as f32);
+        let inv_127: f32 = (1.0 as f32) / (127.5 as f32);
+
+        mut y: i32 = min_y;
+        while (y < max_y) {
+            let dy: f32 = l_y - (y as f32);
+            let v_dy = f32x4::splat(dy);
+            let v_dy2 = f32x4::splat(dy * dy);
+            let row_base: i32 = y * lm_w;
+            let ty: i32 = y - tex_y;
+            mut x: i32 = min_x;
+
+            while ((x + 4) <= max_x) {
+                let tx: i32 = x - tex_x;
+                let row_n: i64 = (npix as i64) + (((ty * nw + tx) * 4) as i64);
+                let n0: i32 = *((row_n + (0 as i64)) as *i32);
+                let n1: i32 = *((row_n + (4 as i64)) as *i32);
+                let n2: i32 = *((row_n + (8 as i64)) as *i32);
+                let n3: i32 = *((row_n + (12 as i64)) as *i32);
+
+                let nx0: f32 = (((n0 >> 16) & 255) as f32) * inv_127 - (1.0 as f32);
+                let nx1: f32 = (((n1 >> 16) & 255) as f32) * inv_127 - (1.0 as f32);
+                let nx2: f32 = (((n2 >> 16) & 255) as f32) * inv_127 - (1.0 as f32);
+                let nx3: f32 = (((n3 >> 16) & 255) as f32) * inv_127 - (1.0 as f32);
+                let v_nx = f32x4(nx0, nx1, nx2, nx3);
+
+                let ny0: f32 = (((n0 >> 8) & 255) as f32) * inv_127 - (1.0 as f32);
+                let ny1: f32 = (((n1 >> 8) & 255) as f32) * inv_127 - (1.0 as f32);
+                let ny2: f32 = (((n2 >> 8) & 255) as f32) * inv_127 - (1.0 as f32);
+                let ny3: f32 = (((n3 >> 8) & 255) as f32) * inv_127 - (1.0 as f32);
+                let v_ny = f32x4(ny0, ny1, ny2, ny3);
+
+                let nz0: f32 = ((n0 & 255) as f32) * inv_127 - (1.0 as f32);
+                let nz1: f32 = ((n1 & 255) as f32) * inv_127 - (1.0 as f32);
+                let nz2: f32 = ((n2 & 255) as f32) * inv_127 - (1.0 as f32);
+                let nz3: f32 = ((n3 & 255) as f32) * inv_127 - (1.0 as f32);
+                let v_nz = f32x4(nz0, nz1, nz2, nz3);
+
+                let v_px = f32x4::splat(x as f32) + v_step;
+                let v_dx = v_lx - v_px;
+                let v_d2 = (v_dx * v_dx) + v_dy2;
+                let v_len = (v_d2 + v_lz2).sqrt();
+                let v_inv_len = v_one / v_len;
+                let v_dot = (v_nx * v_dx) + (v_ny * v_dy) + (v_nz * v_lz);
+                let v_ndotl = (v_dot * v_inv_len).max(v_zero);
+                let v_rad_fall = ((v_one - (v_d2 * v_inv_r2)) * v_int).max(v_zero);
+                let v_att = v_rad_fall * v_ndotl;
+
+                let off: i64 = ((row_base + x) * 4) as i64;
+                let rp: *f32 = ((r_buf as i64) + off) as *f32;
+                let gp: *f32 = ((g_buf as i64) + off) as *f32;
+                let bp: *f32 = ((b_buf as i64) + off) as *f32;
+
+                f32x4::store(rp, f32x4::load(rp) + (v_lr * v_att));
+                f32x4::store(gp, f32x4::load(gp) + (v_lg * v_att));
+                f32x4::store(bp, f32x4::load(bp) + (v_lb * v_att));
+                x = x + 4;
+            }
+            while (x < max_x) {
+                let tx: i32 = x - tex_x;
+                let np: i32 = *(((npix as i64) + (((ty * nw + tx) * 4) as i64)) as *i32);
+                let nx: f32 = (((np >> 16) & 255) as f32) * inv_127 - (1.0 as f32);
+                let ny: f32 = (((np >> 8) & 255) as f32) * inv_127 - (1.0 as f32);
+                let nz: f32 = ((np & 255) as f32) * inv_127 - (1.0 as f32);
+                let dx: f32 = l_x - (x as f32);
+                let d2: f32 = dx * dx + dy * dy;
+                if (d2 < rad_sq) {
+                    let inv_len: f32 = (1.0 as f32) / sp_sqrt(d2 + (576.0 as f32));
+                    let ndotl: f32 = sp_max_f32(0.0 as f32, (nx * dx + ny * dy + nz * (24.0 as f32)) * inv_len);
+                    let att: f32 = sp_clamp01((1.0 as f32) - (d2 * inv_rad_sq)) * l_int * ndotl;
+                    let off: i64 = ((row_base + x) * 4) as i64;
+                    let rp: *f32 = ((r_buf as i64) + off) as *f32;
+                    let gp: *f32 = ((g_buf as i64) + off) as *f32;
+                    let bp: *f32 = ((b_buf as i64) + off) as *f32;
+                    *rp = (*rp) + l_r * att;
+                    *gp = (*gp) + l_g * att;
+                    *bp = (*bp) + l_b * att;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+

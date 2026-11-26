@@ -1,0 +1,7 @@
+package=topdown_rpg
+version=1.0.0
+entry=games/topdown_rpg/main.sph
+opt=-O0
+debug_symbols=False
+exe_bytes=1001984
+icon_present=True

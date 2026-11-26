@@ -1,0 +1,58 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - AABB & Collision Query Primitives
+// Game-agnostic axis-aligned bounding boxes and SIMD batch bounds checks.
+// ============================================================================
+
+import "../math/vec.sph";
+import "../math/geom.sph";
+
+struct SpAABB {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+struct SpCollisionResult {
+    resolved_x: f32,
+    resolved_y: f32,
+    hit_left: bool,
+    hit_right: bool,
+    hit_top: bool,
+    hit_bottom: bool,
+}
+
+fn sp_aabb_create(x: f32, y: f32, w: f32, h: f32): SpAABB {
+    return SpAABB {
+        min_x: x,
+        min_y: y,
+        max_x: x + w,
+        max_y: y + h,
+    };
+}
+
+fn sp_aabb_intersects(a: SpAABB, b: SpAABB): bool {
+    if (a.max_x <= b.min_x || a.min_x >= b.max_x) { return false; }
+    if (a.max_y <= b.min_y || a.min_y >= b.max_y) { return false; }
+    return true;
+}
+
+fn sp_point_in_aabb(px: f32, py: f32, box: SpAABB): bool {
+    return (px >= box.min_x && px <= box.max_x && py >= box.min_y && py <= box.max_y);
+}
+
+fn sp_simd_check_4_boxes_in_bounds(b1: SpAABB, b2: SpAABB, b3: SpAABB, b4: SpAABB,
+                                    bounds_min: f32, bounds_max: f32): bool {
+    let min_x_vec = f32x4(b1.min_x, b2.min_x, b3.min_x, b4.min_x);
+    let max_x_vec = f32x4(b1.max_x, b2.max_x, b3.max_x, b4.max_x);
+    let lower = f32x4::splat(bounds_min);
+    let upper = f32x4::splat(bounds_max);
+    let clamped_min = min_x_vec.max(lower);
+    let clamped_max = max_x_vec.min(upper);
+    let diff1 = (min_x_vec - clamped_min).abs().sum();
+    let diff2 = (max_x_vec - clamped_max).abs().sum();
+    return (diff1 + diff2) < (0.001 as f32);
+}
+

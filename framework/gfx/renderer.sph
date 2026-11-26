@@ -1,0 +1,149 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Unified Auto-Selecting Renderer
+// Selects OpenGL when requested and WGL context is active; falls back cleanly
+// to SoftwareCanvas when SoftwareCanvas is requested or OpenGL is unavailable.
+// Uses flat heap state pointers so vtable calls have zero nested class issues.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/geom.sph";
+import "canvas.sph";
+import "gl_context.sph";
+import "texture_manager.sph";
+import "camera.sph";
+import "backend.sph";
+import "canvas_backend.sph";
+import "gl_backend.sph";
+
+class SpRenderAuto implements SpRenderBackend {
+    active_kind: i32,
+    sw_state: *SpCanvasBackendState,
+    gl_state: *SpGLBackendState,
+
+    fn init(prefer_opengl: bool, canvas: *SpCanvas, gl_ctx: *SpGLContext,
+            tex_mgr: *SpTextureManager, w: i32, h: i32): void {
+        this.sw_state = sp_canvas_state_create(canvas, tex_mgr, w, h);
+        this.gl_state = sp_gl_state_create(gl_ctx, tex_mgr, w, h);
+        mut use_gl: bool = false;
+        unsafe {
+            if (prefer_opengl && ((gl_ctx as i64) != (0 as i64)) && (*gl_ctx).is_active) {
+                use_gl = true;
+            }
+        }
+        if (use_gl) {
+            this.active_kind = sp_backend_kind_opengl();
+        } else {
+            this.active_kind = sp_backend_kind_software();
+        }
+    }
+
+    fn destroy(): void {
+        sp_canvas_state_destroy(this.sw_state);
+        sp_gl_state_destroy(this.gl_state);
+        unsafe {
+            this.sw_state = 0 as *SpCanvasBackendState;
+            this.gl_state = 0 as *SpGLBackendState;
+        }
+    }
+
+    fn is_opengl(): bool {
+        return this.active_kind == sp_backend_kind_opengl();
+    }
+
+    fn begin_frame(clear_color: i32): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_begin_frame(this.gl_state, clear_color);
+        } else {
+            sp_canvas_state_begin_frame(this.sw_state, clear_color);
+        }
+    }
+
+    fn end_frame(): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_end_frame(this.gl_state);
+        } else {
+            sp_canvas_state_end_frame(this.sw_state);
+        }
+    }
+
+    fn set_viewport(rect: *SpRecti): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_set_viewport(this.gl_state, rect);
+        } else {
+            sp_canvas_state_set_viewport(this.sw_state, rect);
+        }
+    }
+
+    fn set_camera(cam: *SpCamera2D): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_set_camera(this.gl_state, cam);
+        } else {
+            sp_canvas_state_set_camera(this.sw_state, cam);
+        }
+    }
+
+    fn set_texture_manager(mgr: *SpTextureManager): void {
+        unsafe {
+            if ((this.sw_state as i64) != (0 as i64)) { (*this.sw_state).tex_mgr = mgr; }
+            if ((this.gl_state as i64) != (0 as i64)) { (*this.gl_state).tex_mgr = mgr; }
+        }
+    }
+
+    fn draw_quad(cmd: *SpRenderQuadCmd): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_draw_quad(this.gl_state, cmd);
+        } else {
+            sp_canvas_state_draw_quad(this.sw_state, cmd);
+        }
+    }
+
+    fn draw_textured_quad(cmd: *SpRenderTexQuadCmd): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_draw_tex_quad(this.gl_state, cmd);
+        } else {
+            sp_canvas_state_draw_tex_quad(this.sw_state, cmd);
+        }
+    }
+
+    fn draw_line(cmd: *SpRenderLineCmd): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_draw_line(this.gl_state, cmd);
+        } else {
+            sp_canvas_state_draw_line(this.sw_state, cmd);
+        }
+    }
+
+    fn draw_circle(cmd: *SpRenderCircleCmd): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_draw_circle(this.gl_state, cmd);
+        } else {
+            sp_canvas_state_draw_circle(this.sw_state, cmd);
+        }
+    }
+
+    fn draw_text(cmd: *SpRenderTextCmd): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_draw_text(this.gl_state, cmd);
+        } else {
+            sp_canvas_state_draw_text(this.sw_state, cmd);
+        }
+    }
+
+    fn flush_batches(): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_flush(this.gl_state);
+        } else {
+            sp_canvas_state_flush(this.sw_state);
+        }
+    }
+
+    fn get_stats(out_stats: *SpRenderStats): void {
+        if (this.active_kind == sp_backend_kind_opengl()) {
+            sp_gl_state_get_stats(this.gl_state, out_stats);
+        } else {
+            sp_canvas_state_get_stats(this.sw_state, out_stats);
+        }
+    }
+}

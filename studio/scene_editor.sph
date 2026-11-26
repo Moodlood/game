@@ -1,0 +1,177 @@
+<?php
+
+// ============================================================================
+// SantientPHP Game Studio - Scene Editor & Gizmos (v0.6.0)
+// Viewport pan/zoom, grid snap, Translate/Rotate/Scale gizmo editing,
+// parent-child reparenting, and .spscene save/load integration.
+// ============================================================================
+
+import "../framework/core/runtime_ffi.sph";
+import "../framework/math/scalar.sph";
+import "../framework/scene/ecs.sph";
+import "../framework/scene/scene_io.sph";
+import "../framework/gfx/camera.sph";
+import "undo_redo.sph";
+
+fn sp_gizmo_translate(): i32 { return 0; }
+fn sp_gizmo_rotate(): i32    { return 1; }
+fn sp_gizmo_scale(): i32     { return 2; }
+
+struct SpStudioEditor {
+    cam_x: f32,
+    cam_y: f32,
+    cam_zoom: f32,
+    snap_enabled: bool,
+    snap_size: f32,
+    gizmo_mode: i32,
+
+    sel_idx: i32,
+    sel_gen: i32,
+    dragging: bool,
+    drag_start_x: f32,
+    drag_start_y: f32,
+    drag_orig_x: f32,
+    drag_orig_y: f32,
+    drag_orig_rot: f32,
+    drag_orig_sx: f32,
+    drag_orig_sy: f32,
+
+    cmd_stack: *SpStudioCmdStack,
+}
+
+fn sp_studio_editor_create(): *SpStudioEditor {
+    unsafe {
+        let ed: *SpStudioEditor = sph_alloc(sizeof(SpStudioEditor) as i64) as *SpStudioEditor;
+        memset(ed as *void, 0, sizeof(SpStudioEditor) as i64);
+        (*ed).cam_zoom = 1.0 as f32;
+        (*ed).snap_enabled = true;
+        (*ed).snap_size = 16.0 as f32;
+        (*ed).gizmo_mode = sp_gizmo_translate();
+        (*ed).cmd_stack = sp_cmd_stack_create(128);
+        return ed;
+    }
+}
+
+fn sp_studio_editor_destroy(ed: *SpStudioEditor): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64)) { return; }
+        sp_cmd_stack_destroy((*ed).cmd_stack);
+        (*ed).cmd_stack = 0 as *SpStudioCmdStack;
+        sph_free(ed as *void);
+    }
+}
+
+fn sp_studio_snap_val(v: f32, step: f32, enabled: bool): f32 {
+    if (!enabled || step <= (0.001 as f32)) { return v; }
+    let q: f32 = v / step;
+    mut r: i32 = q as i32;
+    if (q >= (0.0 as f32) && (q - (r as f32)) >= (0.5 as f32)) { r = r + 1; }
+    else if (q < (0.0 as f32) && ((r as f32) - q) >= (0.5 as f32)) { r = r - 1; }
+    return (r as f32) * step;
+}
+
+fn sp_studio_pan(ed: *SpStudioEditor, dx: f32, dy: f32): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64)) { return; }
+        let z: f32 = sp_max_f32(0.1 as f32, (*ed).cam_zoom);
+        (*ed).cam_x = (*ed).cam_x - dx / z;
+        (*ed).cam_y = (*ed).cam_y - dy / z;
+    }
+}
+
+fn sp_studio_zoom(ed: *SpStudioEditor, delta: f32): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64)) { return; }
+        (*ed).cam_zoom = sp_clamp_f32((*ed).cam_zoom + delta, 0.25 as f32, 4.0 as f32);
+    }
+}
+
+fn sp_studio_select_entity(ed: *SpStudioEditor, id: SpEntityId): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64)) { return; }
+        (*ed).sel_idx = id.index;
+        (*ed).sel_gen = id.generation;
+    }
+}
+
+fn sp_studio_selected_id(ed: *SpStudioEditor): SpEntityId {
+    unsafe {
+        if ((ed as i64) == (0 as i64)) { return sp_entity_null(); }
+        return SpEntityId { index: (*ed).sel_idx, generation: (*ed).sel_gen };
+    }
+}
+
+fn sp_studio_begin_gizmo_drag(ed: *SpStudioEditor, ecs: *SpEcsWorld, wx: f32, wy: f32): bool {
+    unsafe {
+        if ((ed as i64) == (0 as i64) || (ecs as i64) == (0 as i64)) { return false; }
+        let id = SpEntityId { index: (*ed).sel_idx, generation: (*ed).sel_gen };
+        let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+        if ((tp as i64) == (0 as i64)) { return false; }
+        (*ed).dragging = true;
+        (*ed).drag_start_x = wx;
+        (*ed).drag_start_y = wy;
+        (*ed).drag_orig_x = (*tp).local_x;
+        (*ed).drag_orig_y = (*tp).local_y;
+        (*ed).drag_orig_rot = (*tp).local_rot;
+        (*ed).drag_orig_sx = (*tp).local_sx;
+        (*ed).drag_orig_sy = (*tp).local_sy;
+        return true;
+    }
+}
+
+fn sp_studio_update_gizmo_drag(ed: *SpStudioEditor, ecs: *SpEcsWorld, wx: f32, wy: f32): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64) || !(*ed).dragging || (ecs as i64) == (0 as i64)) { return; }
+        let id = SpEntityId { index: (*ed).sel_idx, generation: (*ed).sel_gen };
+        let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+        if ((tp as i64) == (0 as i64)) { return; }
+        let dx: f32 = wx - (*ed).drag_start_x;
+        let dy: f32 = wy - (*ed).drag_start_y;
+        if ((*ed).gizmo_mode == sp_gizmo_translate()) {
+            (*tp).local_x = sp_studio_snap_val((*ed).drag_orig_x + dx, (*ed).snap_size, (*ed).snap_enabled);
+            (*tp).local_y = sp_studio_snap_val((*ed).drag_orig_y + dy, (*ed).snap_size, (*ed).snap_enabled);
+        } else if ((*ed).gizmo_mode == sp_gizmo_rotate()) {
+            (*tp).local_rot = (*ed).drag_orig_rot + dx * (0.01 as f32);
+        } else if ((*ed).gizmo_mode == sp_gizmo_scale()) {
+            (*tp).local_sx = sp_max_f32(0.1 as f32, (*ed).drag_orig_sx + dx * (0.01 as f32));
+            (*tp).local_sy = sp_max_f32(0.1 as f32, (*ed).drag_orig_sy + dy * (0.01 as f32));
+        }
+        (*tp).dirty = true;
+    }
+}
+
+fn sp_studio_end_gizmo_drag(ed: *SpStudioEditor, ecs: *SpEcsWorld): void {
+    unsafe {
+        if ((ed as i64) == (0 as i64) || !(*ed).dragging || (ecs as i64) == (0 as i64)) { return; }
+        (*ed).dragging = false;
+        let id = SpEntityId { index: (*ed).sel_idx, generation: (*ed).sel_gen };
+        let tp: *SpTransformComp = sp_ecs_get_transform(*ecs, id);
+        if ((tp as i64) == (0 as i64)) { return; }
+        sp_cmd_push_transform(
+            (*ed).cmd_stack, id,
+            (*ed).drag_orig_x, (*ed).drag_orig_y, (*ed).drag_orig_rot, (*ed).drag_orig_sx, (*ed).drag_orig_sy,
+            (*tp).local_x, (*tp).local_y, (*tp).local_rot, (*tp).local_sx, (*tp).local_sy
+        );
+    }
+}
+
+fn sp_studio_reparent(ecs: *SpEcsWorld, child: SpEntityId, new_parent: SpEntityId): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        return sp_obj_set_parent((*ecs).objects, child, new_parent);
+    }
+}
+
+fn sp_studio_save_scene(ecs: *SpEcsWorld, scene_name: string, path: string): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        return sp_scene_save_file(*ecs, scene_name, path);
+    }
+}
+
+fn sp_studio_load_scene(ecs: *SpEcsWorld, path: string, &out_name: SpFmtBuf): bool {
+    unsafe {
+        if ((ecs as i64) == (0 as i64)) { return false; }
+        return sp_scene_load_file(*ecs, path, out_name);
+    }
+}

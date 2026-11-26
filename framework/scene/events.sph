@@ -1,0 +1,419 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Dual-Mode Priority Event Bus
+// Priority-ordered queued dispatch + typed SpEventListener subscriptions
+// with deferred unsubscription safety during re-entrant callbacks.
+// Zero (&ref_param) forwarding so sphc v0.2.2 passes true pointers cleanly.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "object.sph";
+
+// Standard Built-In Event Type IDs
+fn sp_ev_any(): i32             { return -1; }
+fn sp_ev_none(): i32            { return 0; }
+fn sp_ev_scene_change(): i32    { return 1; }
+fn sp_ev_obj_created(): i32     { return 2; }
+fn sp_ev_obj_destroyed(): i32   { return 3; }
+fn sp_ev_collision_enter(): i32 { return 4; }
+fn sp_ev_collision_stay(): i32  { return 5; }
+fn sp_ev_collision_exit(): i32  { return 6; }
+fn sp_ev_trigger_enter(): i32   { return 7; }
+fn sp_ev_trigger_exit(): i32    { return 8; }
+fn sp_ev_input_action(): i32    { return 9; }
+fn sp_ev_anim_event(): i32      { return 10; }
+fn sp_ev_ui_click(): i32        { return 11; }
+fn sp_ev_ui_change(): i32       { return 12; }
+fn sp_ev_custom_base(): i32     { return 100; }
+
+struct SpEvent {
+    type_id: i32,
+    priority: i32,
+    source_index: i32,
+    source_gen: i32,
+    target_index: i32,
+    target_gen: i32,
+    i_arg0: i32,
+    i_arg1: i32,
+    f_arg0: f32,
+    f_arg1: f32,
+    tag: string,
+}
+
+fn sp_event_make(type_id: i32, priority: i32, src: SpEntityId, dst: SpEntityId): SpEvent {
+    return SpEvent {
+        type_id: type_id,
+        priority: priority,
+        source_index: src.index,
+        source_gen: src.generation,
+        target_index: dst.index,
+        target_gen: dst.generation,
+        i_arg0: 0,
+        i_arg1: 0,
+        f_arg0: 0.0 as f32,
+        f_arg1: 0.0 as f32,
+        tag: "",
+    };
+}
+
+fn sp_event_source(ev: SpEvent): SpEntityId {
+    return SpEntityId { index: ev.source_index, generation: ev.source_gen };
+}
+
+fn sp_event_target(ev: SpEvent): SpEntityId {
+    return SpEntityId { index: ev.target_index, generation: ev.target_gen };
+}
+
+interface SpEventListener {
+    fn on_event(ev: SpEvent): bool;
+}
+
+struct SpSubMeta {
+    sub_id: i32,
+    type_id: i32,
+    active: bool,
+    pending_unsub: bool,
+}
+
+struct SpEventBus {
+    queue: *SpEvent,
+    queue_count: i32,
+    queue_cap: i32,
+
+    sub_meta: *SpSubMeta,
+    listeners: *void, // *SpEventListener (16 bytes per slot)
+    sub_cap: i32,
+    next_sub_id: i32,
+    dispatch_depth: i32,
+}
+
+fn sp_event_bus_create(max_queue: i32, max_subs: i32): SpEventBus {
+    mut qcap: i32 = max_queue;
+    if (qcap < 16) { qcap = 16; }
+    mut scap: i32 = max_subs;
+    if (scap < 8) { scap = 8; }
+
+    let ev_sz: i64 = sizeof(SpEvent) as i64;
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        let q_mem: *SpEvent = sph_alloc((qcap as i64) * ev_sz + (8 as i64)) as *SpEvent;
+        let m_mem: *SpSubMeta = sph_alloc((scap as i64) * meta_sz) as *SpSubMeta;
+        let l_mem: *void = sph_alloc((scap as i64) * (16 as i64));
+
+        mut i: i32 = 0;
+        while (i < scap) {
+            let mp: *SpSubMeta = ((m_mem as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            (*mp).sub_id = 0;
+            (*mp).type_id = sp_ev_none();
+            (*mp).active = false;
+            (*mp).pending_unsub = false;
+            i = i + 1;
+        }
+
+        return SpEventBus {
+            queue: q_mem,
+            queue_count: 0,
+            queue_cap: qcap,
+            sub_meta: m_mem,
+            listeners: l_mem,
+            sub_cap: scap,
+            next_sub_id: 1,
+            dispatch_depth: 0,
+        };
+    }
+}
+
+fn sp_event_bus_destroy(&bus: SpEventBus): void {
+    unsafe {
+        if ((bus.queue as i64) != (0 as i64)) { sph_free(bus.queue as *void); bus.queue = 0 as *SpEvent; }
+        if ((bus.sub_meta as i64) != (0 as i64)) { sph_free(bus.sub_meta as *void); bus.sub_meta = 0 as *SpSubMeta; }
+        if ((bus.listeners as i64) != (0 as i64)) { sph_free(bus.listeners); bus.listeners = 0 as *void; }
+    }
+    bus.queue_count = 0;
+    bus.sub_cap = 0;
+}
+
+fn sp_event_flush_unsubs_ptr(bus: *SpEventBus): void {
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*bus).sub_cap) {
+            let mp: *SpSubMeta = (((*bus).sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if ((*mp).active && (*mp).pending_unsub) {
+                (*mp).active = false;
+                (*mp).pending_unsub = false;
+                (*mp).sub_id = 0;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_event_subscribe_ptr(bus: *SpEventBus, type_id: i32, listener: SpEventListener): i32 {
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*bus).sub_cap) {
+            let mp: *SpSubMeta = (((*bus).sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if (!(*mp).active) {
+                let id: i32 = (*bus).next_sub_id;
+                (*bus).next_sub_id = (*bus).next_sub_id + 1;
+                (*mp).sub_id = id;
+                (*mp).type_id = type_id;
+                (*mp).active = true;
+                (*mp).pending_unsub = false;
+                let lp: *SpEventListener = (((*bus).listeners as i64) + ((i as i64) * (16 as i64))) as *SpEventListener;
+                *lp = listener;
+                return id;
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn sp_event_subscribe(&bus: SpEventBus, type_id: i32, listener: SpEventListener): i32 {
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < bus.sub_cap) {
+            let mp: *SpSubMeta = ((bus.sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if (!(*mp).active) {
+                let id: i32 = bus.next_sub_id;
+                bus.next_sub_id = bus.next_sub_id + 1;
+                (*mp).sub_id = id;
+                (*mp).type_id = type_id;
+                (*mp).active = true;
+                (*mp).pending_unsub = false;
+                let lp: *SpEventListener = ((bus.listeners as i64) + ((i as i64) * (16 as i64))) as *SpEventListener;
+                *lp = listener;
+                return id;
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn sp_event_unsubscribe_ptr(bus: *SpEventBus, sub_id: i32): void {
+    if (sub_id <= 0) { return; }
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < (*bus).sub_cap) {
+            let mp: *SpSubMeta = (((*bus).sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if ((*mp).active && (*mp).sub_id == sub_id) {
+                if ((*bus).dispatch_depth > 0) {
+                    (*mp).pending_unsub = true;
+                } else {
+                    (*mp).active = false;
+                    (*mp).sub_id = 0;
+                }
+                return;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_event_unsubscribe(&bus: SpEventBus, sub_id: i32): void {
+    if (sub_id <= 0) { return; }
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < bus.sub_cap) {
+            let mp: *SpSubMeta = ((bus.sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if ((*mp).active && (*mp).sub_id == sub_id) {
+                if (bus.dispatch_depth > 0) {
+                    (*mp).pending_unsub = true;
+                } else {
+                    (*mp).active = false;
+                    (*mp).sub_id = 0;
+                }
+                return;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_event_emit_ptr(bus: *SpEventBus, ev: SpEvent): bool {
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    mut consumed: bool = false;
+    unsafe {
+        (*bus).dispatch_depth = (*bus).dispatch_depth + 1;
+        mut i: i32 = 0;
+        while (i < (*bus).sub_cap && !consumed) {
+            let mp: *SpSubMeta = (((*bus).sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if ((*mp).active && !(*mp).pending_unsub) {
+                if ((*mp).type_id == ev.type_id || (*mp).type_id == sp_ev_any()) {
+                    let lp: *SpEventListener = (((*bus).listeners as i64) + ((i as i64) * (16 as i64))) as *SpEventListener;
+                    let l: SpEventListener = *lp;
+                    if (l.on_event(ev)) {
+                        consumed = true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        (*bus).dispatch_depth = (*bus).dispatch_depth - 1;
+        if ((*bus).dispatch_depth == 0) {
+            sp_event_flush_unsubs_ptr(bus);
+        }
+    }
+    return consumed;
+}
+
+fn sp_event_emit(&bus: SpEventBus, ev: SpEvent): bool {
+    let meta_sz: i64 = sizeof(SpSubMeta) as i64;
+    mut consumed: bool = false;
+    bus.dispatch_depth = bus.dispatch_depth + 1;
+    unsafe {
+        mut i: i32 = 0;
+        while (i < bus.sub_cap && !consumed) {
+            let mp: *SpSubMeta = ((bus.sub_meta as i64) + ((i as i64) * meta_sz)) as *SpSubMeta;
+            if ((*mp).active && !(*mp).pending_unsub) {
+                if ((*mp).type_id == ev.type_id || (*mp).type_id == sp_ev_any()) {
+                    let lp: *SpEventListener = ((bus.listeners as i64) + ((i as i64) * (16 as i64))) as *SpEventListener;
+                    let l: SpEventListener = *lp;
+                    if (l.on_event(ev)) {
+                        consumed = true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        bus.dispatch_depth = bus.dispatch_depth - 1;
+        if (bus.dispatch_depth == 0) {
+            mut j: i32 = 0;
+            while (j < bus.sub_cap) {
+                let mp2: *SpSubMeta = ((bus.sub_meta as i64) + ((j as i64) * meta_sz)) as *SpSubMeta;
+                if ((*mp2).active && (*mp2).pending_unsub) {
+                    (*mp2).active = false;
+                    (*mp2).pending_unsub = false;
+                    (*mp2).sub_id = 0;
+                }
+                j = j + 1;
+            }
+        }
+    }
+    return consumed;
+}
+
+fn sp_event_post_ptr(bus: *SpEventBus, ev: SpEvent): bool {
+    unsafe {
+        if ((*bus).queue_count >= (*bus).queue_cap) { return false; }
+        let ev_sz: i64 = sizeof(SpEvent) as i64;
+        mut pos: i32 = (*bus).queue_count;
+        while (pos > 0) {
+            let prev: *SpEvent = (((*bus).queue as i64) + (((pos - 1) as i64) * ev_sz)) as *SpEvent;
+            if ((*prev).priority >= ev.priority) {
+                break;
+            }
+            let dst: *SpEvent = (((*bus).queue as i64) + ((pos as i64) * ev_sz)) as *SpEvent;
+            memcpy(dst as *void, prev as *void, ev_sz);
+            pos = pos - 1;
+        }
+        let target: *SpEvent = (((*bus).queue as i64) + ((pos as i64) * ev_sz)) as *SpEvent;
+        mut tmp: SpEvent = ev;
+        memcpy(target as *void, (&tmp) as *void, ev_sz);
+        (*bus).queue_count = (*bus).queue_count + 1;
+    }
+    return true;
+}
+
+fn sp_event_post(&bus: SpEventBus, ev: SpEvent): bool {
+    if (bus.queue_count >= bus.queue_cap) { return false; }
+    let ev_sz: i64 = sizeof(SpEvent) as i64;
+    unsafe {
+        mut pos: i32 = bus.queue_count;
+        while (pos > 0) {
+            let prev: *SpEvent = ((bus.queue as i64) + (((pos - 1) as i64) * ev_sz)) as *SpEvent;
+            if ((*prev).priority >= ev.priority) {
+                break;
+            }
+            let dst: *SpEvent = ((bus.queue as i64) + ((pos as i64) * ev_sz)) as *SpEvent;
+            memcpy(dst as *void, prev as *void, ev_sz);
+            pos = pos - 1;
+        }
+        let target: *SpEvent = ((bus.queue as i64) + ((pos as i64) * ev_sz)) as *SpEvent;
+        mut tmp: SpEvent = ev;
+        memcpy(target as *void, (&tmp) as *void, ev_sz);
+        bus.queue_count = bus.queue_count + 1;
+    }
+    return true;
+}
+
+fn sp_event_dispatch_queued_ptr(bus: *SpEventBus): i32 {
+    unsafe {
+        if ((*bus).queue_count <= 0) { return 0; }
+        let ev_sz: i64 = sizeof(SpEvent) as i64;
+        mut dispatched: i32 = 0;
+
+        while ((*bus).queue_count > 0 && dispatched < 1024) {
+            let first_ptr: *SpEvent = (*bus).queue;
+            let ev = SpEvent {
+                type_id: (*first_ptr).type_id,
+                priority: (*first_ptr).priority,
+                source_index: (*first_ptr).source_index,
+                source_gen: (*first_ptr).source_gen,
+                target_index: (*first_ptr).target_index,
+                target_gen: (*first_ptr).target_gen,
+                i_arg0: (*first_ptr).i_arg0,
+                i_arg1: (*first_ptr).i_arg1,
+                f_arg0: (*first_ptr).f_arg0,
+                f_arg1: (*first_ptr).f_arg1,
+                tag: (*first_ptr).tag,
+            };
+
+            mut k: i32 = 1;
+            while (k < (*bus).queue_count) {
+                let src: *SpEvent = (((*bus).queue as i64) + ((k as i64) * ev_sz)) as *SpEvent;
+                let dst: *SpEvent = (((*bus).queue as i64) + (((k - 1) as i64) * ev_sz)) as *SpEvent;
+                memcpy(dst as *void, src as *void, ev_sz);
+                k = k + 1;
+            }
+            (*bus).queue_count = (*bus).queue_count - 1;
+            sp_event_emit_ptr(bus, ev);
+            dispatched = dispatched + 1;
+        }
+        return dispatched;
+    }
+}
+
+fn sp_event_dispatch_queued(&bus: SpEventBus): i32 {
+    if (bus.queue_count <= 0) { return 0; }
+    let ev_sz: i64 = sizeof(SpEvent) as i64;
+    mut dispatched: i32 = 0;
+    unsafe {
+        while (bus.queue_count > 0 && dispatched < 1024) {
+            let first_ptr: *SpEvent = bus.queue;
+            let ev = SpEvent {
+                type_id: (*first_ptr).type_id,
+                priority: (*first_ptr).priority,
+                source_index: (*first_ptr).source_index,
+                source_gen: (*first_ptr).source_gen,
+                target_index: (*first_ptr).target_index,
+                target_gen: (*first_ptr).target_gen,
+                i_arg0: (*first_ptr).i_arg0,
+                i_arg1: (*first_ptr).i_arg1,
+                f_arg0: (*first_ptr).f_arg0,
+                f_arg1: (*first_ptr).f_arg1,
+                tag: (*first_ptr).tag,
+            };
+
+            mut k: i32 = 1;
+            while (k < bus.queue_count) {
+                let src: *SpEvent = ((bus.queue as i64) + ((k as i64) * ev_sz)) as *SpEvent;
+                let dst: *SpEvent = ((bus.queue as i64) + (((k - 1) as i64) * ev_sz)) as *SpEvent;
+                memcpy(dst as *void, src as *void, ev_sz);
+                k = k + 1;
+            }
+            bus.queue_count = bus.queue_count - 1;
+            sp_event_emit(bus, ev);
+            dispatched = dispatched + 1;
+        }
+    }
+    return dispatched;
+}

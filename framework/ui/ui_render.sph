@@ -1,0 +1,244 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - UI Screen-Space Renderer & Tweens
+// Renders all UI widgets in screen space via SpRenderBackend with z-order
+// sorting, scissor clipping, focus ring, tooltips, and eased tweens.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../platform/win32_ffi.sph";
+import "../math/scalar.sph";
+import "../math/easing.sph";
+import "../gfx/backend.sph";
+import "../gfx/canvas.sph";
+import "ui_theme.sph";
+import "ui_tree.sph";
+
+fn sp_ui_start_tween(ctx: *SpUiContext, id: SpUiId, ox: f32, oy: f32, dur: f32, ease_kind: i32): void {
+    let np: *SpUiNode = sp_ui_get_node(ctx, id);
+    unsafe {
+        if ((np as i64) == (0 as i64)) { return; }
+        (*np).tween_ox = ox;
+        (*np).tween_oy = oy;
+        (*np).tween_alpha = 0.0 as f32;
+        (*np).tween_timer = 0.0 as f32;
+        (*np).tween_dur = sp_max_f32(0.01 as f32, dur);
+        (*np).tween_ease = ease_kind;
+    }
+}
+
+fn sp_ui_update_tweens(ctx: *SpUiContext, dt: f32): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64) || dt <= (0.0 as f32)) { return; }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        mut i: i32 = 0;
+        while (i < (*ctx).cap) {
+            let np: *SpUiNode = (((*ctx).nodes as i64) + ((i as i64) * nsz)) as *SpUiNode;
+            if ((*np).used && (*np).tween_dur > (0.0 as f32)) {
+                (*np).tween_timer = (*np).tween_timer + dt;
+                let t: f32 = sp_clamp01((*np).tween_timer / (*np).tween_dur);
+                mut e: f32 = sp_ease_linear(t);
+                if ((*np).tween_ease == 1) { e = sp_ease_quad_out(t); }
+                else if ((*np).tween_ease == 2) { e = sp_ease_cubic_out(t); }
+                else if ((*np).tween_ease == 3) { e = sp_ease_back_out(t); }
+                (*np).tween_alpha = e;
+                (*np).tween_ox = (*np).tween_ox * ((1.0 as f32) - e);
+                (*np).tween_oy = (*np).tween_oy * ((1.0 as f32) - e);
+                if (t >= (1.0 as f32)) {
+                    (*np).tween_dur = 0.0 as f32;
+                    (*np).tween_alpha = 1.0 as f32;
+                    (*np).tween_ox = 0.0 as f32;
+                    (*np).tween_oy = 0.0 as f32;
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_ui_draw_node_text(ctx: *SpUiContext, backend: SpRenderBackend): void {
+    unsafe {
+        let idx1: i32 = (*ctx).render_node_idx1;
+        if (idx1 <= 1 || idx1 > (*ctx).cap) { return; }
+        let np: *SpUiNode = (((*ctx).nodes as i64) + (((idx1 - 1) as i64) * (sizeof(SpUiNode) as i64))) as *SpUiNode;
+        if (!(*np).used || !(*np).visible || (*np).text_len <= 0) { return; }
+        let buf: *void = (*np).text_buf;
+        if ((buf as i64) == (0 as i64)) { return; }
+
+        let th: *SpUiStyle = (*ctx).theme;
+        let a: f32 = (*np).tween_alpha;
+        let tc: i32 = sp_ui_modulate_alpha((*th).text_color, a);
+        mut sc: i32 = (*th).font_scale;
+        if (sc < 1) { sc = 1; }
+        let sc_f: f32 = sc as f32;
+        let char_adv: f32 = (6 * sc) as f32;
+
+        let x: f32 = (*np).calc_x + (*np).tween_ox + (8.0 as f32);
+        mut y: f32 = (*np).calc_y + (*np).tween_oy + sp_max_f32(4.0 as f32, ((*np).calc_h - (7.0 as f32)) * (0.5 as f32));
+        if ((*np).kind == sp_ui_panel()) {
+            y = (*np).calc_y + (*np).tween_oy + (8.0 as f32);
+        }
+
+        let len: i32 = (*np).text_len;
+        let max_w: f32 = (*np).calc_w - (12.0 as f32);
+        mut ci: i32 = 0;
+        while (ci < len && ci < 48) {
+            if ((*np).calc_w >= (24.0 as f32) && ((ci as f32) * char_adv + char_adv) > max_w) { break; }
+            mut code: i32 = sp_byte_get(buf, ci as i64);
+            if (code >= 97 && code <= 122) { code = code - 32; }
+            let gx: f32 = x + (ci as f32) * char_adv;
+            mut row: i32 = 0;
+            while (row < 7) {
+                let mask: i32 = sp_font_glyph_row(code, row);
+                if (mask != 0) {
+                    mut col: i32 = 0;
+                    while (col < 5) {
+                        if (((mask >> (4 - col)) & 1) == 1) {
+                            mut pq = sp_quad_cmd(gx + (col as f32) * sc_f, y + (row as f32) * sc_f, sc_f, sc_f, tc, true);
+                            pq.screen_space = true;
+                            backend.draw_quad(&pq);
+                        }
+                        col = col + 1;
+                    }
+                }
+                row = row + 1;
+            }
+            ci = ci + 1;
+        }
+    }
+}
+
+fn sp_ui_draw_node(ctx: *SpUiContext, backend: SpRenderBackend): void {
+    unsafe {
+        let idx1: i32 = (*ctx).render_node_idx1;
+        if (idx1 <= 1 || idx1 > (*ctx).cap) { return; }
+        let np: *SpUiNode = (((*ctx).nodes as i64) + (((idx1 - 1) as i64) * (sizeof(SpUiNode) as i64))) as *SpUiNode;
+        if (!(*np).used || !(*np).visible) { return; }
+        let x: f32 = (*np).calc_x + (*np).tween_ox;
+        let y: f32 = (*np).calc_y + (*np).tween_oy;
+        let w: f32 = (*np).calc_w;
+        let h: f32 = (*np).calc_h;
+        let a: f32 = (*np).tween_alpha;
+        let k: i32 = (*np).kind;
+
+        let th: *SpUiStyle = (*ctx).theme;
+        mut bg: i32 = (*th).bg_color;
+        if ((*np).custom_bg != 0) { bg = (*np).custom_bg; }
+        if (!(*np).enabled) { bg = (*th).disabled_color; }
+        else if ((*np).pressed) { bg = (*th).press_color; }
+        else if ((*np).hovered) { bg = (*th).hover_color; }
+        bg = sp_ui_modulate_alpha(bg, a);
+        let brd: i32 = sp_ui_modulate_alpha((*th).border_color, a);
+        let acc: i32 = sp_ui_modulate_alpha((*th).accent_color, a);
+
+        if (k == sp_ui_panel() || k == sp_ui_button() || k == sp_ui_label() || k == sp_ui_textinput() || k == sp_ui_dropdown() || k == sp_ui_scroll()) {
+            if (k != sp_ui_label()) {
+                mut q = sp_quad_cmd(x, y, w, h, bg, true);
+                q.screen_space = true;
+                backend.draw_quad(&q);
+                mut qb = sp_quad_cmd(x, y, w, h, brd, false);
+                qb.screen_space = true;
+                backend.draw_quad(&qb);
+            }
+
+            if ((*np).text_len > 0) {
+                sp_ui_draw_node_text(ctx, backend);
+            }
+
+            if (k == sp_ui_textinput() && (*np).focused) {
+                let cx: f32 = x + (6.0 as f32) + ((*np).cursor_pos as f32) * (6.0 as f32);
+                mut cur_q = sp_quad_cmd(cx, y + (4.0 as f32), 2.0 as f32, sp_max_f32(4.0 as f32, h - (8.0 as f32)), acc, true);
+                cur_q.screen_space = true;
+                backend.draw_quad(&cur_q);
+            }
+        } else if (k == sp_ui_progress()) {
+            mut q = sp_quad_cmd(x, y, w, h, bg, true);
+            q.screen_space = true;
+            backend.draw_quad(&q);
+            let frac: f32 = sp_clamp01(((*np).value - (*np).min_val) / sp_max_f32(0.0001 as f32, (*np).max_val - (*np).min_val));
+            mut qf = sp_quad_cmd(x + (2.0 as f32), y + (2.0 as f32), sp_max_f32(0.0 as f32, (w - (4.0 as f32)) * frac), sp_max_f32(0.0 as f32, h - (4.0 as f32)), acc, true);
+            qf.screen_space = true;
+            backend.draw_quad(&qf);
+        } else if (k == sp_ui_slider()) {
+            let track_y: f32 = y + h * (0.5 as f32) - (3.0 as f32);
+            mut qt = sp_quad_cmd(x, track_y, w, 6.0 as f32, bg, true);
+            qt.screen_space = true;
+            backend.draw_quad(&qt);
+            let frac: f32 = sp_clamp01(((*np).value - (*np).min_val) / sp_max_f32(0.0001 as f32, (*np).max_val - (*np).min_val));
+            mut qk = sp_quad_cmd(x + frac * sp_max_f32(0.0 as f32, w - (12.0 as f32)), y + (2.0 as f32), 12.0 as f32, sp_max_f32(4.0 as f32, h - (4.0 as f32)), acc, true);
+            qk.screen_space = true;
+            backend.draw_quad(&qk);
+        } else if (k == sp_ui_checkbox()) {
+            let box_sz: f32 = sp_min_f32(w, h);
+            mut qb = sp_quad_cmd(x, y, box_sz, box_sz, bg, true);
+            qb.screen_space = true;
+            backend.draw_quad(&qb);
+            mut qo = sp_quad_cmd(x, y, box_sz, box_sz, brd, false);
+            qo.screen_space = true;
+            backend.draw_quad(&qo);
+            if ((*np).checked) {
+                mut qc = sp_quad_cmd(x + (4.0 as f32), y + (4.0 as f32), sp_max_f32(2.0 as f32, box_sz - (8.0 as f32)), sp_max_f32(2.0 as f32, box_sz - (8.0 as f32)), acc, true);
+                qc.screen_space = true;
+                backend.draw_quad(&qc);
+            }
+        } else if (k == sp_ui_image() && (*np).tex_id > 0) {
+            mut tq = sp_tex_quad_cmd((*np).tex_id, (*np).src_x, (*np).src_y, (*np).src_w, (*np).src_h, x, y, w, h);
+            tq.opacity = a;
+            tq.screen_space = true;
+            backend.draw_textured_quad(&tq);
+        }
+
+        // Focus ring
+        if ((*np).focused) {
+            let fc: i32 = sp_ui_modulate_alpha((*th).focus_color, a);
+            mut fr = sp_quad_cmd(x - (2.0 as f32), y - (2.0 as f32), w + (4.0 as f32), h + (4.0 as f32), fc, false);
+            fr.screen_space = true;
+            backend.draw_quad(&fr);
+        }
+    }
+}
+
+fn sp_ui_render(ctx: *SpUiContext, backend: SpRenderBackend): void {
+    unsafe {
+        if ((ctx as i64) == (0 as i64)) { return; }
+        let nsz: i64 = sizeof(SpUiNode) as i64;
+        mut stack: [i32; 64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        mut sp: i32 = 1;
+        stack[0] = 1;
+        while (sp > 0) {
+            sp = sp - 1;
+            let idx1: i32 = stack[sp];
+            if (idx1 > 0 && idx1 <= (*ctx).cap) {
+                let np: *SpUiNode = (((*ctx).nodes as i64) + (((idx1 - 1) as i64) * nsz)) as *SpUiNode;
+                if ((*np).used && (*np).visible) {
+                    if (idx1 > 1) {
+                        (*ctx).render_node_idx1 = idx1;
+                        sp_ui_draw_node(ctx, backend);
+                    }
+                    // Push children in reverse? Push first_child -> next_sibling
+                    mut c: i32 = (*np).first_child;
+                    while (c > 0 && sp < 64) {
+                        stack[sp] = c;
+                        sp = sp + 1;
+                        let cp: *SpUiNode = (((*ctx).nodes as i64) + (((c - 1) as i64) * nsz)) as *SpUiNode;
+                        c = (*cp).next_sibling;
+                    }
+                }
+            }
+        }
+
+        // Render active tooltip overlay if hovered >= 0.4s
+        if ((*ctx).hovered_idx > 0 && (*ctx).hover_time >= (0.4 as f32)) {
+            let hid = SpUiId { index: (*ctx).hovered_idx, generation: (*ctx).hovered_gen };
+            let hp: *SpUiNode = sp_ui_get_node(ctx, hid);
+            if ((hp as i64) != (0 as i64) && (*hp).tooltip_len > 0) {
+                let tw: f32 = ((*hp).tooltip_len as f32) * (6.0 as f32) + (12.0 as f32);
+                let th: *SpUiStyle = (*ctx).theme;
+                mut qt = sp_quad_cmd((*hp).calc_x, (*hp).calc_y - (24.0 as f32), tw, 20.0 as f32, (*th).tooltip_bg, true);
+                qt.screen_space = true;
+                backend.draw_quad(&qt);
+            }
+        }
+    }
+}

@@ -1,0 +1,48 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Crash Diagnostics Handler (v0.7.0)
+// Installs Win32 SetUnhandledExceptionFilter and writes subsystem status
+// + memory telemetry diagnostic crash logs.
+// ============================================================================
+
+import "runtime_ffi.sph";
+import "fmt.sph";
+import "../platform/win32_ffi.sph";
+
+fn sp_crash_handler_proc(exc_info: *void): i32 {
+    unsafe {
+        mut b = sp_fmt_create(256 as i64);
+        sp_fmt_append_str(b, "FATAL: Unhandled exception in SantientPHP Engine! current_bytes=");
+        sp_fmt_append_i32(b, sph_current_bytes() as i32);
+        sp_fmt_append_file_line(b, "crash_report.log");
+        sp_fmt_destroy(b);
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+fn sp_crash_install_handler(): void {
+    unsafe {
+        SetUnhandledExceptionFilter((&sp_crash_handler_proc) as *void);
+    }
+}
+
+fn sp_crash_write_report(path: string, subsystem: string, msg: string): bool {
+    unsafe {
+        mut b = sp_fmt_create(512 as i64);
+        sp_fmt_append_str(b, "[CRASH] subsystem=");
+        sp_fmt_append_str(b, subsystem);
+        sp_fmt_append_str(b, " msg=");
+        sp_fmt_append_str(b, msg);
+        sp_fmt_append_str(b, " allocs=");
+        sp_fmt_append_i32(b, sph_alloc_count() as i32);
+        sp_fmt_append_str(b, " frees=");
+        sp_fmt_append_i32(b, sph_free_count() as i32);
+        sp_fmt_append_str(b, " bytes=");
+        sp_fmt_append_i32(b, sph_current_bytes() as i32);
+        let ok: bool = sp_fmt_append_file_line(b, path);
+        sp_fmt_destroy(b);
+        return ok;
+    }
+}
+

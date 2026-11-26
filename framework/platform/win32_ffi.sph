@@ -1,0 +1,116 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Centralized Win32 & Native GUI/GL/Audio FFI
+// Isolates all platform-specific Windows APIs behind framework/platform/.
+// ============================================================================
+
+import "../math/vec.sph";
+import "../math/geom.sph";
+
+// Win32 Timing, Console & Input (kernel32 / user32)
+extern "C" fn QueryPerformanceCounter(lpPerformanceCount: *i64): i32;
+extern "C" fn QueryPerformanceFrequency(lpFrequency: *i64): i32;
+extern "C" fn Sleep(dwMilliseconds: i32): void;
+extern "C" fn AttachConsole(dwProcessId: i32): i32;
+extern "C" fn GetAsyncKeyState(vKey: i32): i32;
+extern "C" fn GetCursorPos(lpPoint: *SpVec2i): i32;
+extern "C" fn ScreenToClient(hwnd: *void, lpPoint: *SpVec2i): i32;
+extern "C" fn GetClientRect(hwnd: *void, lpRect: *SpRecti): i32;
+extern "C" fn LoadLibraryA(lpLibFileName: string): *void;
+extern "C" fn FreeLibrary(hLibModule: *void): i32;
+extern "C" fn GetProcAddress(hModule: *void, lpProcName: string): *void;
+extern "C" fn VirtualAlloc(lpAddress: *void, dwSize: i64, flAllocationType: i32, flProtect: i32): *void;
+extern "C" fn VirtualProtect(lpAddress: *void, dwSize: i64, flNewProtect: i32, lpflOldProtect: *i32): i32;
+extern "C" fn VirtualFree(lpAddress: *void, dwSize: i64, dwFreeType: i32): i32;
+extern "C" fn GetFileAttributesExA(lpFileName: string, fInfoLevelId: i32, lpFileInformation: *void): i32;
+extern "C" fn MoveFileExA(lpExistingFileName: string, lpNewFileName: string, dwFlags: i32): i32;
+extern "C" fn SetUnhandledExceptionFilter(lpTopLevelExceptionFilter: *void): *void;
+
+// Native Win32 Window & DIB Canvas Compatibility Layer (libsph_gui.a)
+extern "C" fn sph_gui_window_create(title: string, width: i32, height: i32): *void;
+extern "C" fn sph_gui_window_show(hwnd: *void, show: i32): void;
+extern "C" fn sph_gui_window_set_title(hwnd: *void, title: string): void;
+extern "C" fn sph_gui_window_get_size(hwnd: *void, out_w: *i32, out_h: *i32): void;
+extern "C" fn sph_gui_window_set_size(hwnd: *void, width: i32, height: i32): void;
+extern "C" fn sph_gui_window_close(hwnd: *void): void;
+extern "C" fn sph_gui_window_is_open(hwnd: *void): i32;
+extern "C" fn sph_gui_window_destroy(hwnd: *void): void;
+extern "C" fn sph_gui_window_toggle_fullscreen(hwnd: *void): void;
+extern "C" fn sph_gui_pump_events(): i32;
+extern "C" fn sph_gui_quit(): void;
+extern "C" fn sph_gui_messagebox(parent: *void, text: string, title: string, utype: i32): i32;
+
+// 32-bit RGBA Framebuffer Surface (libsph_gui.a DIB backing)
+extern "C" fn sph_canvas_create(hwnd: *void, width: i32, height: i32): *void;
+extern "C" fn sph_canvas_destroy(canvas: *void): void;
+extern "C" fn sph_canvas_get_pixels(canvas: *void): *i32;
+extern "C" fn sph_canvas_clear(canvas: *void, color: i32): void;
+extern "C" fn sph_canvas_fill_rect(canvas: *void, x: i32, y: i32, w: i32, h: i32, color: i32): void;
+extern "C" fn sph_canvas_draw_rect(canvas: *void, x: i32, y: i32, w: i32, h: i32, color: i32): void;
+extern "C" fn sph_canvas_present(canvas: *void): void;
+extern "C" fn sph_canvas_map_mouse(canvas: *void, client_x: i32, client_y: i32, out_x: *i32, out_y: *i32): void;
+
+// Hardware OpenGL Context & Core GL 1.1 Pipeline (libsph_gui.a + opengl32.dll)
+extern "C" fn sph_gl_context_create(hwnd: *void): *void;
+extern "C" fn sph_gl_swap_buffers(hwnd: *void): void;
+extern "C" fn sph_gl_make_current(hwnd: *void, ctx: *void): void;
+extern "C" fn wglGetProcAddress(lpszProc: string): *void;
+
+extern "C" fn glClearColor(r: f32, g: f32, b: f32, a: f32): void;
+extern "C" fn glClear(mask: i32): void;
+extern "C" fn glViewport(x: i32, y: i32, width: i32, height: i32): void;
+extern "C" fn glScissor(x: i32, y: i32, width: i32, height: i32): void;
+extern "C" fn glMatrixMode(mode: i32): void;
+extern "C" fn glLoadIdentity(): void;
+extern "C" fn glPushMatrix(): void;
+extern "C" fn glPopMatrix(): void;
+extern "C" fn glTranslatef(x: f32, y: f32, z: f32): void;
+extern "C" fn glRotatef(angle: f32, x: f32, y: f32, z: f32): void;
+extern "C" fn glScalef(x: f32, y: f32, z: f32): void;
+extern "C" fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, nearVal: f64, farVal: f64): void;
+extern "C" fn glBegin(mode: i32): void;
+extern "C" fn glEnd(): void;
+extern "C" fn glVertex2f(x: f32, y: f32): void;
+extern "C" fn glTexCoord2f(s: f32, t: f32): void;
+extern "C" fn glColor4f(r: f32, g: f32, b: f32, a: f32): void;
+extern "C" fn glColor4ub(r: u8, g: u8, b: u8, a: u8): void;
+extern "C" fn glEnable(cap: i32): void;
+extern "C" fn glDisable(cap: i32): void;
+extern "C" fn glBlendFunc(sfactor: i32, dfactor: i32): void;
+extern "C" fn glGenTextures(n: i32, textures: *i32): void;
+extern "C" fn glDeleteTextures(n: i32, textures: *i32): void;
+extern "C" fn glBindTexture(target: i32, texture: i32): void;
+extern "C" fn glTexParameteri(target: i32, pname: i32, param: i32): void;
+extern "C" fn glTexImage2D(target: i32, level: i32, internalformat: i32, width: i32, height: i32, border: i32, format: i32, typ: i32, pixels: *void): void;
+extern "C" fn glTexSubImage2D(target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, typ: i32, pixels: *void): void;
+extern "C" fn glPixelStorei(pname: i32, param: i32): void;
+extern "C" fn glEnableClientState(array: i32): void;
+extern "C" fn glDisableClientState(array: i32): void;
+extern "C" fn glVertexPointer(size: i32, typ: i32, stride: i32, pointer: *void): void;
+extern "C" fn glTexCoordPointer(size: i32, typ: i32, stride: i32, pointer: *void): void;
+extern "C" fn glColorPointer(size: i32, typ: i32, stride: i32, pointer: *void): void;
+extern "C" fn glDrawArrays(mode: i32, first: i32, count: i32): void;
+extern "C" fn glGetError(): i32;
+extern "C" fn glGetIntegerv(pname: i32, data: *i32): void;
+extern "C" fn glGetString(name: i32): *u8;
+extern "C" fn glFlush(): void;
+extern "C" fn glFinish(): void;
+
+// Legacy Audio Compat (libsph_gui.a winmm.dll mixer - replaced by pure-SPH mixer in Phase 6)
+extern "C" fn sph_audio_init(): void;
+extern "C" fn sph_audio_shutdown(): void;
+extern "C" fn sph_audio_play_sfx(sfx_id: i32): void;
+extern "C" fn sph_audio_set_bgm(track_id: i32): void;
+extern "C" fn sph_audio_set_volume(vol: f32): void;
+extern "C" fn sph_audio_toggle_mute(): void;
+
+// WinMM PCM Audio Output & Joystick/Gamepad Polling (winmm.dll)
+extern "C" fn waveOutOpen(phwo: *void, uDeviceID: i32, pwfx: *void, dwCallback: *void, dwInstance: *void, fdwOpen: i32): i32;
+extern "C" fn waveOutPrepareHeader(hwo: *void, pwh: *void, cbwh: i32): i32;
+extern "C" fn waveOutUnprepareHeader(hwo: *void, pwh: *void, cbwh: i32): i32;
+extern "C" fn waveOutWrite(hwo: *void, pwh: *void, cbwh: i32): i32;
+extern "C" fn waveOutReset(hwo: *void): i32;
+extern "C" fn waveOutClose(hwo: *void): i32;
+extern "C" fn joyGetPosEx(uJoyID: i32, pji: *void): i32;
+

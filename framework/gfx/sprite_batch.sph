@@ -1,0 +1,308 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Sprite Command Queue, Sorting & Batching
+// Queues SpSprite draw commands, performs optional camera frustum culling,
+// sorts by (layer, sort_order, texture_id, blend_mode), and flushes in batches.
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "../math/geom.sph";
+import "camera.sph";
+import "backend.sph";
+
+struct SpSprite {
+    texture_id: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    rotation: f32,
+    color: i32,
+    opacity: f32,
+    flip_x: bool,
+    flip_y: bool,
+    layer: i32,
+    sort_order: i32,
+    blend_mode: i32,
+}
+
+struct SpSpriteBatch {
+    commands: *SpSprite,
+    indices: *i32,
+    count: i32,
+    capacity: i32,
+    max_batch_size: i32,
+    culled_count: i32,
+    batch_flushes: i32,
+    draw_calls: i32,
+}
+
+fn sp_sprite_make(tex_id: i32, sx: i32, sy: i32, sw: i32, sh: i32,
+                  x: f32, y: f32, w: f32, h: f32): SpSprite {
+    return SpSprite {
+        texture_id: tex_id,
+        src_x: sx, src_y: sy, src_w: sw, src_h: sh,
+        x: x, y: y, w: w, h: h,
+        pivot_x: 0.0 as f32,
+        pivot_y: 0.0 as f32,
+        rotation: 0.0 as f32,
+        color: -1,
+        opacity: 1.0 as f32,
+        flip_x: false,
+        flip_y: false,
+        layer: 0,
+        sort_order: 0,
+        blend_mode: sp_blend_alpha(),
+    };
+}
+
+fn sp_batch_create(capacity: i32): SpSpriteBatch {
+    mut cap: i32 = capacity;
+    if (cap < 64) { cap = 64; }
+    let ssz: i64 = sizeof(SpSprite) as i64;
+    unsafe {
+        let cmds: *SpSprite = sph_alloc((cap as i64) * ssz) as *SpSprite;
+        let idx: *i32 = sph_alloc((cap as i64) * (4 as i64)) as *i32;
+        return SpSpriteBatch {
+            commands: cmds,
+            indices: idx,
+            count: 0,
+            capacity: cap,
+            max_batch_size: cap,
+            culled_count: 0,
+            batch_flushes: 0,
+            draw_calls: 0,
+        };
+    }
+}
+
+fn sp_batch_destroy(&b: SpSpriteBatch): void {
+    unsafe {
+        if ((b.commands as i64) != (0 as i64)) {
+            sph_free(b.commands as *void);
+            b.commands = 0 as *SpSprite;
+        }
+        if ((b.indices as i64) != (0 as i64)) {
+            sph_free(b.indices as *void);
+            b.indices = 0 as *i32;
+        }
+    }
+    b.count = 0;
+    b.capacity = 0;
+}
+
+fn sp_batch_begin(&b: SpSpriteBatch): void {
+    b.count = 0;
+    b.culled_count = 0;
+    b.batch_flushes = 0;
+    b.draw_calls = 0;
+}
+
+fn sp_batch_submit(&b: SpSpriteBatch, spr: SpSprite): bool {
+    if (b.count >= b.capacity) { return false; }
+    let ssz: i64 = sizeof(SpSprite) as i64;
+    unsafe {
+        let idx: i32 = b.count;
+        let dst: *SpSprite = ((b.commands as i64) + ((idx as i64) * ssz)) as *SpSprite;
+        (*dst).texture_id = spr.texture_id;
+        (*dst).src_x = spr.src_x;
+        (*dst).src_y = spr.src_y;
+        (*dst).src_w = spr.src_w;
+        (*dst).src_h = spr.src_h;
+        (*dst).x = spr.x;
+        (*dst).y = spr.y;
+        (*dst).w = spr.w;
+        (*dst).h = spr.h;
+        (*dst).pivot_x = spr.pivot_x;
+        (*dst).pivot_y = spr.pivot_y;
+        (*dst).rotation = spr.rotation;
+        (*dst).color = spr.color;
+        (*dst).opacity = spr.opacity;
+        (*dst).flip_x = spr.flip_x;
+        (*dst).flip_y = spr.flip_y;
+        (*dst).layer = spr.layer;
+        (*dst).sort_order = spr.sort_order;
+        (*dst).blend_mode = spr.blend_mode;
+
+        *(((b.indices as i64) + ((idx * 4) as i64)) as *i32) = idx;
+        b.count = idx + 1;
+    }
+    return true;
+}
+
+// Conservative world-space AABB for a potentially pivoted & rotated sprite
+fn sp_sprite_world_bounds(spr: SpSprite): SpBounds {
+    if (sp_abs_f32(spr.rotation) < (0.0001 as f32)) {
+        let min_x: f32 = spr.x - spr.pivot_x * spr.w;
+        let min_y: f32 = spr.y - spr.pivot_y * spr.h;
+        return SpBounds {
+            min_x: min_x,
+            min_y: min_y,
+            max_x: min_x + spr.w,
+            max_y: min_y + spr.h,
+        };
+    }
+    let rad: f32 = sp_max_f32(spr.w, spr.h);
+    return SpBounds {
+        min_x: spr.x - rad,
+        min_y: spr.y - rad,
+        max_x: spr.x + rad,
+        max_y: spr.y + rad,
+    };
+}
+
+// Submits only if the sprite's world AABB overlaps the camera frustum
+fn sp_batch_submit_culled(&b: SpSpriteBatch, spr: SpSprite, cam: SpCamera2D): bool {
+    let view: SpBounds = sp_camera_view_bounds(cam);
+    let sb: SpBounds = sp_sprite_world_bounds(spr);
+    if (!sp_bounds_intersects(view, sb)) {
+        b.culled_count = b.culled_count + 1;
+        return false;
+    }
+    return sp_batch_submit(b, spr);
+}
+
+fn sp_batch_cmp(cmds: *SpSprite, ia: i32, ib: i32): i32 {
+    let ssz: i64 = sizeof(SpSprite) as i64;
+    unsafe {
+        let a: *SpSprite = ((cmds as i64) + ((ia as i64) * ssz)) as *SpSprite;
+        let b: *SpSprite = ((cmds as i64) + ((ib as i64) * ssz)) as *SpSprite;
+        if ((*a).layer != (*b).layer) {
+            if ((*a).layer < (*b).layer) { return -1; }
+            return 1;
+        }
+        if ((*a).sort_order != (*b).sort_order) {
+            if ((*a).sort_order < (*b).sort_order) { return -1; }
+            return 1;
+        }
+        if ((*a).texture_id != (*b).texture_id) {
+            if ((*a).texture_id < (*b).texture_id) { return -1; }
+            return 1;
+        }
+        if ((*a).blend_mode != (*b).blend_mode) {
+            if ((*a).blend_mode < (*b).blend_mode) { return -1; }
+            return 1;
+        }
+        if (ia < ib) { return -1; }
+        if (ia > ib) { return 1; }
+        return 0;
+    }
+}
+
+fn sp_batch_qsort(cmds: *SpSprite, indices: *i32, lo: i32, hi: i32): void {
+    if (lo >= hi) { return; }
+    unsafe {
+        if ((hi - lo) <= 16) {
+            mut i: i32 = lo + 1;
+            while (i <= hi) {
+                let key_idx: i32 = *(((indices as i64) + ((i * 4) as i64)) as *i32);
+                mut j: i32 = i - 1;
+                while (j >= lo) {
+                    let cmp_idx: i32 = *(((indices as i64) + ((j * 4) as i64)) as *i32);
+                    if (sp_batch_cmp(cmds, cmp_idx, key_idx) > 0) {
+                        *(((indices as i64) + (((j + 1) * 4) as i64)) as *i32) = cmp_idx;
+                        j = j - 1;
+                    } else {
+                        break;
+                    }
+                }
+                *(((indices as i64) + (((j + 1) * 4) as i64)) as *i32) = key_idx;
+                i = i + 1;
+            }
+            return;
+        }
+
+        let mid: i32 = lo + ((hi - lo) / 2);
+        let pivot_idx: i32 = *(((indices as i64) + ((mid * 4) as i64)) as *i32);
+        mut i: i32 = lo;
+        mut j: i32 = hi;
+        while (i <= j) {
+            while (sp_batch_cmp(cmds, *(((indices as i64) + ((i * 4) as i64)) as *i32), pivot_idx) < 0) {
+                i = i + 1;
+            }
+            while (sp_batch_cmp(cmds, *(((indices as i64) + ((j * 4) as i64)) as *i32), pivot_idx) > 0) {
+                j = j - 1;
+            }
+            if (i <= j) {
+                let pi: *i32 = ((indices as i64) + ((i * 4) as i64)) as *i32;
+                let pj: *i32 = ((indices as i64) + ((j * 4) as i64)) as *i32;
+                let tmp: i32 = *pi;
+                *pi = *pj;
+                *pj = tmp;
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if (lo < j) { sp_batch_qsort(cmds, indices, lo, j); }
+        if (i < hi) { sp_batch_qsort(cmds, indices, i, hi); }
+    }
+}
+
+fn sp_batch_sort(&b: SpSpriteBatch): void {
+    if (b.count <= 1) { return; }
+    sp_batch_qsort(b.commands, b.indices, 0, b.count - 1);
+}
+
+// Sorts and submits all queued sprites to any SpRenderBackend, counting batch flushes
+fn sp_batch_flush(&b: SpSpriteBatch, backend: SpRenderBackend): void {
+    if (b.count <= 0) { return; }
+    sp_batch_sort(b);
+
+    let ssz: i64 = sizeof(SpSprite) as i64;
+    mut cur_tex: i32 = -999999;
+    mut cur_blend: i32 = -999999;
+    mut cur_run: i32 = 0;
+
+    unsafe {
+        mut i: i32 = 0;
+        while (i < b.count) {
+            let idx: i32 = *(((b.indices as i64) + ((i * 4) as i64)) as *i32);
+            let sp: *SpSprite = ((b.commands as i64) + ((idx as i64) * ssz)) as *SpSprite;
+
+            if (cur_run == 0 || (*sp).texture_id != cur_tex || (*sp).blend_mode != cur_blend || cur_run >= b.max_batch_size) {
+                if (cur_run > 0) {
+                    backend.flush_batches();
+                }
+                b.batch_flushes = b.batch_flushes + 1;
+                b.draw_calls = b.draw_calls + 1;
+                cur_tex = (*sp).texture_id;
+                cur_blend = (*sp).blend_mode;
+                cur_run = 0;
+            }
+
+            mut cmd = SpRenderTexQuadCmd {
+                texture_id: (*sp).texture_id,
+                src_x: (*sp).src_x,
+                src_y: (*sp).src_y,
+                src_w: (*sp).src_w,
+                src_h: (*sp).src_h,
+                dst_x: (*sp).x,
+                dst_y: (*sp).y,
+                dst_w: (*sp).w,
+                dst_h: (*sp).h,
+                pivot_x: (*sp).pivot_x,
+                pivot_y: (*sp).pivot_y,
+                rotation: (*sp).rotation,
+                color: (*sp).color,
+                opacity: (*sp).opacity,
+                flip_x: (*sp).flip_x,
+                flip_y: (*sp).flip_y,
+                blend_mode: (*sp).blend_mode,
+                screen_space: false,
+            };
+            backend.draw_textured_quad(&cmd);
+            cur_run = cur_run + 1;
+            i = i + 1;
+        }
+    }
+    backend.flush_batches();
+}
+

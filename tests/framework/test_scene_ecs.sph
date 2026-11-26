@@ -1,0 +1,145 @@
+<?php
+
+// ============================================================================
+// Framework Automated Test: Phase 2 - Generational Objects, ECS, Archetypes & Transform Hierarchy
+// ============================================================================
+
+import "../../framework/core/runtime_ffi.sph";
+import "../../framework/math/scalar.sph";
+import "../../framework/math/vec.sph";
+import "../../framework/scene/object.sph";
+import "../../framework/scene/ecs.sph";
+import "../../framework/scene/transform_system.sph";
+
+fn assert_true(cond: bool, msg: string, &fails: i32): void {
+    if (!cond) {
+        println(msg);
+        fails = fails + 1;
+    }
+}
+
+class TestLifecycleRecorder implements SpCompLifecycleHandler {
+    enables: i32,
+    disables: i32,
+    destroys: i32,
+
+    fn on_comp_enable(id: SpEntityId, comp_id: i32): void {
+        this.enables = this.enables + 1;
+    }
+    fn on_comp_disable(id: SpEntityId, comp_id: i32): void {
+        this.disables = this.disables + 1;
+    }
+    fn on_comp_destroy(id: SpEntityId, comp_id: i32): void {
+        this.destroys = this.destroys + 1;
+    }
+}
+
+struct CustomHealthComp {
+    hp: i32,
+    max_hp: i32,
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fails: i32 = 0;
+
+    mut ecs: SpEcsWorld = sp_ecs_create(64);
+    mut rec = new TestLifecycleRecorder();
+    rec.enables = 0;
+    rec.disables = 0;
+    rec.destroys = 0;
+    assert_true(sp_ecs_add_lifecycle_handler(ecs, rec), "FAIL: add_lifecycle_handler", fails);
+
+    // 1. Generational ID create & recycle safety
+    let e1: SpEntityId = sp_ecs_create_entity(ecs, "Hero");
+    let e2: SpEntityId = sp_ecs_create_entity(ecs, "Sidekick");
+    assert_true(sp_ecs_is_alive(ecs, e1), "FAIL: e1 not alive", fails);
+    assert_true(sp_obj_name_eq(ecs.objects, e1, "Hero"), "FAIL: e1 name mismatch", fails);
+
+    // Attach components & test Transform hierarchy
+    mut xf1: SpTransformComp = sp_transform_comp_default();
+    xf1.local_x = 100.0 as f32;
+    xf1.local_y = 50.0 as f32;
+    sp_ecs_add_transform(ecs, e1, xf1);
+
+    mut xf2: SpTransformComp = sp_transform_comp_default();
+    xf2.local_x = 10.0 as f32;
+    xf2.local_y = 20.0 as f32;
+    sp_ecs_add_transform(ecs, e2, xf2);
+
+    assert_true(sp_xform_set_parent(ecs, e2, e1), "FAIL: set_parent e2->e1", fails);
+    assert_true(!sp_xform_set_parent(ecs, e1, e2), "FAIL: cycle e1->e2 allowed", fails);
+    assert_true(!sp_xform_set_parent(ecs, e1, e1), "FAIL: self-parent allowed", fails);
+
+    let synced: i32 = sp_xform_sync_hierarchy(ecs);
+    assert_true(synced == 2, "FAIL: expected 2 initial synced transforms", fails);
+
+    mut world2: SpTransformComp = sp_transform_comp_default();
+    assert_true(sp_xform_get_world(ecs, e2, world2), "FAIL: get_world e2", fails);
+    assert_true(sp_approx_eq(world2.world_x, 110.0 as f32, 0.01 as f32), "FAIL: e2 world_x != 110", fails);
+    assert_true(sp_approx_eq(world2.world_y, 70.0 as f32, 0.01 as f32), "FAIL: e2 world_y != 70", fails);
+
+    // Clean subtree skipped on redundant sync
+    assert_true(sp_xform_sync_hierarchy(ecs) == 0, "FAIL: clean transforms re-synced", fails);
+
+    // Active-in-hierarchy check
+    sp_obj_set_active(ecs.objects, e1, false);
+    assert_true(!sp_obj_is_active_in_hierarchy(ecs.objects, e2), "FAIL: child active when parent inactive", fails);
+    sp_obj_set_active(ecs.objects, e1, true);
+    assert_true(sp_obj_is_active_in_hierarchy(ecs.objects, e2), "FAIL: child inactive when parent active", fails);
+
+    // 2. Archetype queries & custom runtime component registration
+    let custom_hp_id: i32 = sp_ecs_register_component(ecs, sizeof(CustomHealthComp) as i32, "CustomHealth");
+    assert_true(custom_hp_id == 8, "FAIL: custom component id != 8", fails);
+
+    let e3: SpEntityId = sp_ecs_create_entity(ecs, "Slime");
+    sp_obj_set_tag(ecs.objects, e3, 42);
+    sp_ecs_add_transform(ecs, e3, sp_transform_comp_default());
+    sp_ecs_add_collider(ecs, e3, sp_collider_comp_aabb(0.0 as f32, 0.0 as f32, 16.0 as f32, 16.0 as f32, false));
+
+    unsafe {
+        mut hp_val = CustomHealthComp { hp: 25, max_hp: 50 };
+        sp_ecs_attach_raw(ecs, e3, custom_hp_id, (&hp_val) as *void);
+        let hp_ptr: *CustomHealthComp = sp_ecs_get_raw_ptr(ecs, e3, custom_hp_id) as *CustomHealthComp;
+        assert_true((hp_ptr as i64) != (0 as i64) && (*hp_ptr).hp == 25, "FAIL: custom component readback", fails);
+
+        let query_buf: *SpEntityId = sph_alloc((16 as i64) * (8 as i64)) as *SpEntityId;
+        let xf_mask: i64 = sp_comp_bit(sp_comp_transform());
+        let xf_cnt: i32 = sp_ecs_query_mask(ecs, xf_mask, query_buf, 16);
+        assert_true(xf_cnt == 3, "FAIL: archetype query transform count != 3", fails);
+
+        let col_mask: i64 = sp_comp_bit(sp_comp_transform()) | sp_comp_bit(sp_comp_collider()) | sp_comp_bit(custom_hp_id);
+        let col_cnt: i32 = sp_ecs_query_mask(ecs, col_mask, query_buf, 16);
+        assert_true(col_cnt == 1, "FAIL: archetype query multi-comp count != 1", fails);
+        assert_true((*query_buf).index == e3.index && (*query_buf).generation == e3.generation, "FAIL: multi-comp query returned wrong entity", fails);
+        sph_free(query_buf as *void);
+    }
+
+    // 3. Component enable/disable lifecycle & deferred subtree destruction
+    sp_ecs_set_comp_enabled(ecs, e3, custom_hp_id, false);
+    assert_true(!sp_ecs_is_comp_enabled(ecs, e3, custom_hp_id), "FAIL: disable custom comp", fails);
+    assert_true(rec.disables == 1, "FAIL: on_comp_disable count != 1", fails);
+
+    sp_ecs_destroy_entity(ecs, e1);
+    assert_true(sp_ecs_is_alive(ecs, e1), "FAIL: deferred destroy removed immediately", fails);
+    let destroyed_n: i32 = sp_ecs_flush_destroyed(ecs);
+    assert_true(destroyed_n == 2, "FAIL: subtree destroy count != 2", fails);
+    assert_true(!sp_ecs_is_alive(ecs, e1), "FAIL: stale e1 still alive", fails);
+    assert_true(!sp_ecs_is_alive(ecs, e2), "FAIL: stale e2 still alive", fails);
+    assert_true(rec.destroys >= 2, "FAIL: on_comp_destroy not fired", fails);
+
+    // Slot reuse bumps generation so old handle e1 stays invalid
+    let recycled: SpEntityId = sp_ecs_create_entity(ecs, "NewHero");
+    assert_true(sp_ecs_is_alive(ecs, recycled), "FAIL: recycled entity not alive", fails);
+    assert_true(!sp_ecs_is_alive(ecs, e1), "FAIL: stale e1 resurrected after slot reuse!", fails);
+
+    sp_ecs_destroy(ecs);
+    assert_true(sph_alloc_count() == sph_free_count(), "FAIL: test_scene_ecs leaked heap allocations", fails);
+    assert_true(sph_current_bytes() == (0 as i64), "FAIL: test_scene_ecs current_bytes != 0", fails);
+
+    if (fails == 0) {
+        println("PASS: test_scene_ecs (objects, hierarchy, sparse ECS, archetypes, zero leaks)");
+        return 0;
+    }
+    return 1;
+}

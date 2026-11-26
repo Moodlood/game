@@ -1,0 +1,192 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Reusable Formatting Buffer (Zero Hot-Path Leaks)
+// Uses a single pre-allocated slab byte buffer to format HUD, telemetry, and logs
+// without invoking sph_string_concat() (+) inside the frame loop.
+// ============================================================================
+
+import "runtime_ffi.sph";
+
+struct SpFmtBuf {
+    ptr: *u8,
+    len: i64,
+    cap: i64,
+}
+
+fn sp_fmt_create(capacity: i64): SpFmtBuf {
+    mut cap: i64 = capacity;
+    if (cap < (64 as i64)) { cap = 64 as i64; }
+    unsafe {
+        // +8 guard bytes protect adjacent slab headers from wide byte stores in sphc codegen
+        let mem: *u8 = sph_alloc(cap + (8 as i64)) as *u8;
+        memset(mem as *void, 0, cap + (8 as i64));
+        return SpFmtBuf {
+            ptr: mem,
+            len: 0 as i64,
+            cap: cap,
+        };
+    }
+}
+
+fn sp_fmt_destroy(&buf: SpFmtBuf): void {
+    unsafe {
+        if ((buf.ptr as i64) != (0 as i64)) {
+            sph_free(buf.ptr as *void);
+            buf.ptr = 0 as *u8;
+        }
+        buf.len = 0 as i64;
+        buf.cap = 0 as i64;
+    }
+}
+
+fn sp_fmt_reset(&buf: SpFmtBuf): void {
+    buf.len = 0 as i64;
+    unsafe {
+        if ((buf.ptr as i64) != (0 as i64)) {
+            sp_byte_set(buf.ptr as *void, 0 as i64, 0);
+        }
+    }
+}
+
+fn sp_fmt_get_u8(buf: SpFmtBuf, idx: i64): i32 {
+    if (idx < (0 as i64) || idx >= buf.len) {
+        return 0;
+    }
+    unsafe {
+        return sp_byte_get(buf.ptr as *void, idx);
+    }
+}
+
+fn sp_fmt_push_byte(&buf: SpFmtBuf, byte_val: i32): void {
+    unsafe {
+        if ((buf.ptr as i64) == (0 as i64)) { return; }
+        if ((buf.len + (1 as i64)) >= buf.cap) { return; }
+        sp_byte_set(buf.ptr as *void, buf.len, byte_val & 255);
+        buf.len = buf.len + (1 as i64);
+        sp_byte_set(buf.ptr as *void, buf.len, 0);
+    }
+}
+
+fn sp_fmt_append_str(&buf: SpFmtBuf, s: string): void {
+    let slen: i64 = sph_string_len(s);
+    mut i: i64 = 0 as i64;
+    while (i < slen) {
+        if ((buf.len + (1 as i64)) >= buf.cap) { return; }
+        let ch: i32 = sph_string_char_at(s, i);
+        sp_fmt_push_byte(buf, ch);
+        i = i + (1 as i64);
+    }
+}
+
+fn sp_fmt_append_buf(&dst: SpFmtBuf, src: SpFmtBuf): void {
+    mut i: i64 = 0 as i64;
+    while (i < src.len) {
+        if ((dst.len + (1 as i64)) >= dst.cap) { return; }
+        sp_fmt_push_byte(dst, sp_fmt_get_u8(src, i));
+        i = i + (1 as i64);
+    }
+}
+
+fn sp_fmt_append_i64(&buf: SpFmtBuf, val: i64): void {
+    if (val == (0 as i64)) {
+        sp_fmt_push_byte(buf, 48); // '0'
+        return;
+    }
+    mut n: i64 = val;
+    if (n < (0 as i64)) {
+        sp_fmt_push_byte(buf, 45); // '-'
+        n = -n;
+    }
+    // Extract digits in reverse into small stack array (max 20 digits)
+    mut rev: [i32; 24] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    mut count: i32 = 0;
+    while (n > (0 as i64) && count < 24) {
+        let d: i32 = (n % (10 as i64)) as i32;
+        rev[count] = 48 + d;
+        count = count + 1;
+        n = n / (10 as i64);
+    }
+    mut i: i32 = count - 1;
+    while (i >= 0) {
+        sp_fmt_push_byte(buf, rev[i]);
+        i = i - 1;
+    }
+}
+
+fn sp_fmt_append_i32(&buf: SpFmtBuf, val: i32): void {
+    sp_fmt_append_i64(buf, val as i64);
+}
+
+fn sp_fmt_append_i32_pad2(&buf: SpFmtBuf, val: i32): void {
+    if (val >= 0 && val < 10) {
+        sp_fmt_push_byte(buf, 48);
+    }
+    sp_fmt_append_i32(buf, val);
+}
+
+fn sp_fmt_append_i32_pad3(&buf: SpFmtBuf, val: i32): void {
+    if (val >= 0 && val < 10) {
+        sp_fmt_push_byte(buf, 48);
+        sp_fmt_push_byte(buf, 48);
+    } else if (val >= 10 && val < 100) {
+        sp_fmt_push_byte(buf, 48);
+    }
+    sp_fmt_append_i32(buf, val);
+}
+
+fn sp_fmt_append_f32(&buf: SpFmtBuf, val: f32, decimals: i32): void {
+    mut v: f32 = val;
+    if (v < (0.0 as f32)) {
+        sp_fmt_push_byte(buf, 45);
+        v = -v;
+    }
+    let whole: i64 = v as i64;
+    sp_fmt_append_i64(buf, whole);
+    if (decimals <= 0) { return; }
+
+    sp_fmt_push_byte(buf, 46); // '.'
+    mut frac: f32 = v - (whole as f32);
+    mut d: i32 = 0;
+    while (d < decimals) {
+        frac = frac * (10.0 as f32);
+        mut digit: i32 = frac as i32;
+        if (digit < 0) { digit = 0; }
+        if (digit > 9) { digit = 9; }
+        sp_fmt_push_byte(buf, 48 + digit);
+        frac = frac - (digit as f32);
+        d = d + 1;
+    }
+}
+
+fn sp_fmt_append_bool(&buf: SpFmtBuf, val: bool): void {
+    if (val) {
+        sp_fmt_append_str(buf, "true");
+    } else {
+        sp_fmt_append_str(buf, "false");
+    }
+}
+
+fn sp_fmt_print_line(buf: SpFmtBuf): void {
+    unsafe {
+        if ((buf.ptr as i64) == (0 as i64)) { return; }
+    }
+    puts(buf.ptr);
+}
+
+fn sp_fmt_append_file_line(buf: SpFmtBuf, path: string): bool {
+    unsafe {
+        if ((buf.ptr as i64) == (0 as i64)) { return false; }
+        let f: *void = fopen(path, "ab");
+        if ((f as i64) == (0 as i64)) {
+            return false;
+        }
+        if (buf.len > (0 as i64)) {
+            fwrite(buf.ptr as *void, 1 as i64, buf.len, f);
+        }
+        mut nl: u8 = 10 as u8;
+        fwrite((&nl) as *void, 1 as i64, 1 as i64, f);
+        fclose(f);
+        return true;
+    }
+}

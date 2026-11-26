@@ -1,0 +1,133 @@
+<?php
+
+// ============================================================================
+// SantientPHP 2D Game Framework - Software Post-Processing Effects
+// Provides vignette, color grading/tint, and bright-pass bloom passes over
+// any SpCanvas (windowed DIB or headless offscreen framebuffer).
+// ============================================================================
+
+import "../core/runtime_ffi.sph";
+import "../math/scalar.sph";
+import "canvas.sph";
+
+fn sp_fx_vignette(ce: SpCanvas, strength: f32, softness: f32): void {
+    if (!ce.is_valid || ce.width <= 0 || ce.height <= 0) { return; }
+    let s: f32 = sp_clamp01(strength);
+    if (s <= (0.001 as f32)) { return; }
+    let half_w: f32 = (ce.width as f32) * (0.5 as f32);
+    let half_h: f32 = (ce.height as f32) * (0.5 as f32);
+    let inv_w: f32 = (1.0 as f32) / half_w;
+    let inv_h: f32 = (1.0 as f32) / half_h;
+    let inner: f32 = sp_clamp_f32(1.0 as f32 - softness, 0.1 as f32, 0.95 as f32);
+
+    mut y: i32 = 0;
+    unsafe {
+        while (y < ce.height) {
+            let ny: f32 = ((y as f32) - half_h) * inv_h;
+            let ny2: f32 = ny * ny;
+            let row_base: i64 = (ce.pixels as i64) + (((y * ce.width) as i64) * (4 as i64));
+            mut x: i32 = 0;
+            while (x < ce.width) {
+                let nx: f32 = ((x as f32) - half_w) * inv_w;
+                let r2: f32 = nx * nx + ny2;
+                if (r2 > inner) {
+                    let t: f32 = sp_clamp01((r2 - inner) / ((2.0 as f32) - inner));
+                    let factor: f32 = (1.0 as f32) - (t * s);
+                    let ptr: *i32 = (row_base + ((x * 4) as i64)) as *i32;
+                    let px: i32 = *ptr;
+                    let r: i32 = (((px >> 16) & 255) as f32 * factor) as i32;
+                    let g: i32 = (((px >> 8) & 255) as f32 * factor) as i32;
+                    let b: i32 = ((px & 255) as f32 * factor) as i32;
+                    *ptr = (px & (-16777216)) | (r << 16) | (g << 8) | b;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+}
+
+fn sp_fx_color_grade(ce: SpCanvas, mul_r: f32, mul_g: f32, mul_b: f32, brightness: f32): void {
+    if (!ce.is_valid) { return; }
+    let total: i32 = ce.width * ce.height;
+    let add_b: f32 = brightness * (255.0 as f32);
+    mut i: i32 = 0;
+    unsafe {
+        while (i < total) {
+            let ptr: *i32 = ((ce.pixels as i64) + ((i * 4) as i64)) as *i32;
+            let px: i32 = *ptr;
+            let r: i32 = sp_clamp_i32(((((px >> 16) & 255) as f32) * mul_r + add_b) as i32, 0, 255);
+            let g: i32 = sp_clamp_i32(((((px >> 8) & 255) as f32) * mul_g + add_b) as i32, 0, 255);
+            let b: i32 = sp_clamp_i32((((px & 255) as f32) * mul_b + add_b) as i32, 0, 255);
+            *ptr = (px & (-16777216)) | (r << 16) | (g << 8) | b;
+            i = i + 1;
+        }
+    }
+}
+
+fn sp_fx_bloom(ce: SpCanvas, threshold: i32, intensity: f32): void {
+    if (!ce.is_valid || ce.width <= 2 || ce.height <= 2) { return; }
+    let total: i32 = ce.width * ce.height;
+    let bytes: i64 = (total as i64) * (4 as i64);
+    unsafe {
+        let glow: *i32 = sph_alloc(bytes) as *i32;
+        if ((glow as i64) == (0 as i64)) { return; }
+
+        // 1. Bright-pass extraction
+        mut i: i32 = 0;
+        while (i < total) {
+            let px: i32 = *(((ce.pixels as i64) + ((i * 4) as i64)) as *i32);
+            let r: i32 = (px >> 16) & 255;
+            let g: i32 = (px >> 8) & 255;
+            let b: i32 = px & 255;
+            let luma: i32 = (r * 77 + g * 150 + b * 29) >> 8;
+            if (luma >= threshold) {
+                *(((glow as i64) + ((i * 4) as i64)) as *i32) = px;
+            } else {
+                *(((glow as i64) + ((i * 4) as i64)) as *i32) = 0;
+            }
+            i = i + 1;
+        }
+
+        // 2. 3x3 box blur + additive composite onto canvas
+        let scale: f32 = sp_clamp_f32(intensity, 0.0 as f32, 2.0 as f32);
+        mut y: i32 = 1;
+        while (y < (ce.height - 1)) {
+            mut x: i32 = 1;
+            while (x < (ce.width - 1)) {
+                mut sr: i32 = 0;
+                mut sg: i32 = 0;
+                mut sb: i32 = 0;
+                mut ky: i32 = -1;
+                while (ky <= 1) {
+                    let row_off: i32 = (y + ky) * ce.width;
+                    mut kx: i32 = -1;
+                    while (kx <= 1) {
+                        let gp: i32 = *(((glow as i64) + (((row_off + x + kx) * 4) as i64)) as *i32);
+                        sr = sr + ((gp >> 16) & 255);
+                        sg = sg + ((gp >> 8) & 255);
+                        sb = sb + (gp & 255);
+                        kx = kx + 1;
+                    }
+                    ky = ky + 1;
+                }
+                if (sr > 0 || sg > 0 || sb > 0) {
+                    let dst_ptr: *i32 = ((ce.pixels as i64) + (((y * ce.width + x) * 4) as i64)) as *i32;
+                    let dpx: i32 = *dst_ptr;
+                    let ar: i32 = (((sr / 9) as f32) * scale) as i32;
+                    let ag: i32 = (((sg / 9) as f32) * scale) as i32;
+                    let ab: i32 = (((sb / 9) as f32) * scale) as i32;
+                    let nr: i32 = sp_min_i32(255, ((dpx >> 16) & 255) + ar);
+                    let ng: i32 = sp_min_i32(255, ((dpx >> 8) & 255) + ag);
+                    let nb: i32 = sp_min_i32(255, (dpx & 255) + ab);
+                    *dst_ptr = (dpx & (-16777216)) | (nr << 16) | (ng << 8) | nb;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+
+        sph_free(glow as *void);
+    }
+}
+

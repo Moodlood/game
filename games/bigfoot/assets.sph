@@ -1,0 +1,361 @@
+<?php
+
+// ============================================================================
+// Bigfoot Platformer - Procedural Sprite Atlas & Bigfoot Character Sheet
+// Keeps Bigfoot-specific sprite generation & legacy bigfoot.bmp injection
+// strictly isolated inside games/bigfoot/.
+// ============================================================================
+
+import "../../framework/math/color.sph";
+import "../../framework/gfx/texture.sph";
+import "tiles.sph";
+
+extern "C" fn sph_canvas_inject_bigfoot(atlas_pixels: *i32, atlas_w: i32, atlas_h: i32, dst_x: i32, dst_y: i32): void;
+
+fn bf_set_px(tex: SpTexture, x: i32, y: i32, color: i32): void {
+    sp_texture_set_pixel(tex, x, y, color);
+}
+
+fn bf_generate_sprite_atlas(): SpTexture {
+    let tex: SpTexture = sp_texture_create(128, 128);
+    sp_texture_clear(tex, 0);
+
+    let col_grass_hi: i32 = sp_color_to_u32(sp_color_rgb(105, 210, 70));
+    let col_grass: i32    = bf_col_grass_green();
+    let col_dirt: i32     = bf_col_dirt_brown();
+    let col_dirt_dk1: i32 = sp_color_to_u32(sp_color_rgb(110, 65, 35));
+    let col_dirt_dk2: i32 = sp_color_to_u32(sp_color_rgb(120, 70, 38));
+    let col_stone: i32    = bf_col_stone_gray();
+    let col_dgray: i32    = sp_col_dark_gray();
+    let col_lgray: i32    = sp_col_light_gray();
+    let col_coin_hi: i32  = sp_color_to_u32(sp_color_rgb(255, 245, 140));
+    let col_coin: i32     = bf_col_coin_gold();
+    let col_coin_dk: i32  = sp_color_to_u32(sp_color_rgb(200, 150, 10));
+    let col_spike: i32    = bf_col_spike_silver();
+    let col_white: i32    = sp_col_white();
+    let col_pink: i32     = bf_col_spring_pink();
+    let col_yellow: i32   = sp_col_yellow();
+    let col_green: i32    = sp_col_green();
+    let col_red: i32      = sp_col_red();
+    let col_mag: i32      = sp_col_magenta();
+    let col_cyan: i32     = sp_col_cyan();
+    let col_bat1: i32     = sp_color_to_u32(sp_color_rgb(120, 30, 160));
+    let col_bat2: i32     = sp_color_to_u32(sp_color_rgb(80, 20, 110));
+    let col_crk: i32      = sp_color_to_u32(sp_color_rgb(40, 45, 50));
+
+    // 1. Tile (1, 0): Grass Platform (X: 16..31, Y: 0..15)
+    mut y: i32 = 0;
+    while (y < 16) {
+        mut x: i32 = 16;
+        while (x < 32) {
+            let lx: i32 = x - 16;
+            if (y < 4) {
+                mut c: i32 = col_grass_hi;
+                if ((lx + y) % 3 == 0) { c = col_grass; }
+                bf_set_px(tex, x, y, c);
+            } else if (y < 6) {
+                mut c: i32 = col_dirt;
+                if (lx % 2 == 0) { c = col_grass; }
+                bf_set_px(tex, x, y, c);
+            } else {
+                mut c: i32 = col_dirt;
+                if ((lx * 7 + y * 13) % 5 == 0) { c = col_dirt_dk1; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 2. Tile (2, 0): Dirt Block (X: 32..47, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 32;
+        while (x < 48) {
+            let lx: i32 = x - 32;
+            mut c: i32 = col_dirt;
+            if ((lx * 3 + y * 7) % 4 == 0) { c = col_dirt_dk2; }
+            bf_set_px(tex, x, y, c);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 3. Tile (3, 0): Stone Brick (X: 48..63, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 48;
+        while (x < 64) {
+            let lx: i32 = x - 48;
+            if (y == 0 || y == 7 || y == 15 || (y < 7 && lx == 0) || (y >= 7 && lx == 8)) {
+                bf_set_px(tex, x, y, col_dgray);
+            } else {
+                mut c: i32 = col_stone;
+                if ((lx + y) % 4 == 0) { c = col_lgray; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 4. Tile (4, 0): Gold Coin (X: 64..79, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 64;
+        while (x < 80) {
+            let dx: i32 = x - 71;
+            let dy: i32 = y - 8;
+            let dist_sq: i32 = dx * dx + dy * dy;
+            if (dist_sq <= 30) {
+                mut c: i32 = col_coin_dk;
+                if (dist_sq <= 12) { c = col_coin_hi; }
+                else if (dist_sq <= 22) { c = col_coin; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 5. Tile (5, 0): Iron Spikes Hazard (X: 80..95, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 80;
+        while (x < 96) {
+            let lx: i32 = x - 80;
+            mut s1: i32 = 15 - lx;
+            if (lx < 8) { s1 = lx; }
+            mut s2: i32 = 7 - lx;
+            if (lx >= 8) { s2 = lx - 8; }
+            let apex1: i32 = 15 - (s1 * 3);
+            let apex2: i32 = 15 - (s2 * 3);
+            if (y >= apex1 || y >= apex2) {
+                mut c: i32 = col_spike;
+                if (y == apex1 || y == apex2) { c = col_white; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 6. Tile (6, 0): Spring Pad (X: 96..111, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 96;
+        while (x < 112) {
+            let lx: i32 = x - 96;
+            if (y >= 13) {
+                bf_set_px(tex, x, y, col_dgray);
+            } else if (y >= 5 && y <= 7) {
+                bf_set_px(tex, x, y, col_pink);
+            } else if (y >= 8 && y <= 12 && lx >= 5 && lx <= 10) {
+                bf_set_px(tex, x, y, col_yellow);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 7. Tile (7, 0): Goal Flag (X: 112..127, Y: 0..15)
+    y = 0;
+    while (y < 16) {
+        mut x: i32 = 112;
+        while (x < 128) {
+            let lx: i32 = x - 112;
+            if (lx == 2 || lx == 3) {
+                bf_set_px(tex, x, y, col_coin);
+            } else if (lx >= 4 && lx <= 13 && y >= 1 && y <= 8) {
+                mut c: i32 = col_green;
+                if (lx == 13 || y == 1 || y == 8) { c = col_yellow; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 11. Enemy Slime (X: 48..63, Y: 16..31)
+    y = 16;
+    while (y < 32) {
+        mut x: i32 = 48;
+        while (x < 64) {
+            let lx: i32 = x - 48;
+            let ly: i32 = y - 16;
+            if (ly >= 6 && ly <= 14 && lx >= 2 && lx <= 13) {
+                let dx: i32 = lx - 7;
+                let dy: i32 = ly - 10;
+                if (dx * dx + dy * dy <= 28) {
+                    mut c: i32 = col_mag;
+                    if (ly == 8 && (lx == 5 || lx == 10)) { c = col_red; }
+                    bf_set_px(tex, x, y, c);
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 12. Heart Icon (X: 64..79, Y: 16..31)
+    y = 16;
+    while (y < 32) {
+        mut x: i32 = 64;
+        while (x < 80) {
+            let lx: i32 = x - 64;
+            let ly: i32 = y - 16;
+            if ((ly == 2 && (lx == 4 || lx == 5 || lx == 10 || lx == 11)) ||
+                (ly == 3 && (lx >= 3 && lx <= 12)) ||
+                (ly == 4 && (lx >= 2 && lx <= 13)) ||
+                (ly == 5 && (lx >= 3 && lx <= 12)) ||
+                (ly == 6 && (lx >= 4 && lx <= 11)) ||
+                (ly == 7 && (lx >= 5 && lx <= 10)) ||
+                (ly == 8 && (lx >= 6 && lx <= 9)) ||
+                (ly == 9 && (lx == 7 || lx == 8))) {
+                bf_set_px(tex, x, y, col_red);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 13. Chaser Drone / Bat (X: 80..95, Y: 16..31)
+    y = 16;
+    while (y < 32) {
+        mut x: i32 = 80;
+        while (x < 96) {
+            let lx: i32 = x - 80;
+            let ly: i32 = y - 16;
+            if (ly >= 4 && ly <= 11) {
+                if (lx >= 6 && lx <= 9) {
+                    mut c: i32 = col_bat1;
+                    if (ly == 6 && (lx == 7 || lx == 8)) { c = col_red; }
+                    bf_set_px(tex, x, y, c);
+                } else if ((lx >= 2 && lx <= 5) || (lx >= 10 && lx <= 13)) {
+                    if (ly >= 5 && ly <= 9) {
+                        bf_set_px(tex, x, y, col_bat2);
+                    }
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 14. Predictive Turret (X: 96..111, Y: 16..31)
+    y = 16;
+    while (y < 32) {
+        mut x: i32 = 96;
+        while (x < 112) {
+            let lx: i32 = x - 96;
+            let ly: i32 = y - 16;
+            if (ly >= 4 && ly <= 14 && lx >= 2 && lx <= 13) {
+                mut c: i32 = col_stone;
+                if (ly >= 7 && ly <= 10 && lx >= 4 && lx <= 11) { c = col_cyan; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 15. Sky Knight Boss (X: 0..23, Y: 32..63)
+    y = 32;
+    while (y < 64) {
+        mut x: i32 = 0;
+        while (x < 24) {
+            let lx: i32 = x;
+            let ly: i32 = y - 32;
+            if (ly >= 2 && ly <= 10 && lx >= 6 && lx <= 17) {
+                mut c: i32 = col_coin;
+                if (ly == 6 && lx >= 9 && lx <= 14) { c = col_red; }
+                bf_set_px(tex, x, y, c);
+            } else if (ly >= 11 && ly <= 22 && lx >= 4 && lx <= 19) {
+                mut c: i32 = col_lgray;
+                if (lx <= 6 || lx >= 17) { c = col_red; }
+                bf_set_px(tex, x, y, c);
+            } else if (ly >= 23 && ly <= 30 && ((lx >= 6 && lx <= 10) || (lx >= 13 && lx <= 17))) {
+                bf_set_px(tex, x, y, col_dgray);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 16. Moving Platform (X: 48..79, Y: 32..43)
+    y = 32;
+    while (y < 44) {
+        mut x: i32 = 48;
+        while (x < 80) {
+            let lx: i32 = x - 48;
+            let ly: i32 = y - 32;
+            if (ly < 4) {
+                bf_set_px(tex, x, y, col_lgray);
+            } else if (ly < 10) {
+                bf_set_px(tex, x, y, col_stone);
+            } else {
+                mut c: i32 = col_dgray;
+                if ((lx >= 6 && lx <= 10) || (lx >= 21 && lx <= 25)) { c = col_cyan; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 17. Crumbling Block (X: 80..95, Y: 32..47)
+    y = 32;
+    while (y < 48) {
+        mut x: i32 = 80;
+        while (x < 96) {
+            let lx: i32 = x - 80;
+            let ly: i32 = y - 32;
+            mut c: i32 = col_stone;
+            if (lx == ly || (lx + ly == 15) || (lx == 8 && ly >= 4)) { c = col_crk; }
+            bf_set_px(tex, x, y, c);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 18. Checkpoint Flag (X: 96..111, Y: 32..55)
+    y = 32;
+    while (y < 56) {
+        mut x: i32 = 96;
+        while (x < 112) {
+            let lx: i32 = x - 96;
+            let ly: i32 = y - 32;
+            if (lx == 3 || lx == 4) {
+                bf_set_px(tex, x, y, col_lgray);
+            } else if (lx >= 5 && lx <= 14 && ly >= 2 && ly <= 12) {
+                bf_set_px(tex, x, y, col_green);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 19. Plasma Bullet (X: 112..119, Y: 32..39)
+    y = 32;
+    while (y < 40) {
+        mut x: i32 = 112;
+        while (x < 120) {
+            let dx: i32 = x - 115;
+            let dy: i32 = y - 35;
+            if (dx * dx + dy * dy <= 8) {
+                mut c: i32 = col_cyan;
+                if (dx * dx + dy * dy <= 2) { c = col_white; }
+                bf_set_px(tex, x, y, c);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    // 20. Bigfoot Character Sheet (4 frames 24x32 at X: 0..95, Y: 64..95)
+    unsafe {
+        sph_canvas_inject_bigfoot(tex.pixels, 128, 128, 0, 64);
+    }
+
+    return tex;
+}

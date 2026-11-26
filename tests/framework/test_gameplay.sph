@@ -1,0 +1,171 @@
+<?php
+
+// ============================================================================
+// Phase 7 Test: Additional Gameplay Systems (v0.5.0)
+// Tests: SIMD SpParticlePool/Emitter, Chunked SpTilemap (auto-tile, anim, cull),
+// Nested SpPrefabRegistry + overrides, SpAiFsm/BehaviorTree/Steering,
+// SpNavGrid A* + string-pulling smoothing, Versioned SpSaveDoc + atomic save,
+// zero heap leaks.
+// ============================================================================
+
+import "../../framework/framework.sph";
+
+fn assert_true(cond: bool, msg: string, fails: *i32): void {
+    unsafe {
+        if (!cond) {
+            println(msg);
+            *fails = (*fails) + 1;
+        }
+    }
+}
+
+class TestBtLeaf implements SpBtLeafEval {
+    allow_leaf1: bool;
+    fn eval_leaf(leaf_id: i32, ctx: *void): i32 {
+        if (leaf_id == 1 && this.allow_leaf1) { return sp_bt_success(); }
+        if (leaf_id == 2) { return sp_bt_success(); }
+        return sp_bt_failure();
+    }
+}
+
+fn main(): i32 {
+    sph_mem_reset_stats();
+    mut fail_cnt: i32 = 0;
+    let fails: *i32 = &fail_cnt;
+
+    // ------------------------------------------------------------------------
+    // 1. Pooled SIMD Particle System
+    // ------------------------------------------------------------------------
+    mut ppool: SpParticlePool = sp_particle_pool_create(32);
+    mut pem: SpParticleEmitter = sp_emitter_default(100.0 as f32, 100.0 as f32);
+    let spawned: i32 = sp_emitter_burst(&ppool, &pem, 10);
+    assert_true(spawned == 10 && ppool.active_count == 10, "FAIL: particle burst", fails);
+
+    mut batch: SpSpriteBatch = sp_batch_create(64);
+    sp_particle_pool_update_simd(&ppool, &pem, 0.1 as f32);
+    sp_particle_pool_render(&ppool, &batch, &pem);
+    assert_true(batch.count == 10, "FAIL: particle render submit", fails);
+    sp_batch_destroy(batch);
+    sp_particle_pool_destroy(ppool);
+
+    // ------------------------------------------------------------------------
+    // 2. Multi-Layer Chunked Tilemap
+    // ------------------------------------------------------------------------
+    mut tm: SpTilemap = sp_tilemap_create(32, 32, 16, 16, 1, 8);
+    sp_tilemap_set(&tm, sp_tmap_layer_collision(), 2, 2, 5);
+    sp_tilemap_set(&tm, sp_tmap_layer_collision(), 3, 2, 5);
+    sp_tilemap_set(&tm, sp_tmap_layer_collision(), 2, 3, 5);
+    assert_true(sp_tilemap_autotile_mask4(&tm, sp_tmap_layer_collision(), 2, 2, 5) == (2 | 4), "FAIL: tilemap mask4", fails);
+
+    sp_tilemap_add_anim_tile(&tm, 5, 3, 0.2 as f32);
+    sp_tilemap_update(&tm, 0.25 as f32);
+    assert_true(sp_tilemap_resolve_tile(&tm, 5) == 6, "FAIL: animated tile frame", fails);
+
+    mut tbatch: SpSpriteBatch = sp_batch_create(64);
+    let sub_t: i32 = sp_tilemap_render_layer(&tm, &tbatch, sp_tmap_layer_collision(), SpRect { x: 0.0 as f32, y: 0.0 as f32, w: 128.0 as f32, h: 128.0 as f32 });
+    assert_true(sub_t == 3, "FAIL: tilemap viewport render", fails);
+    sp_batch_destroy(tbatch);
+    sp_tilemap_destroy(tm);
+
+    // ------------------------------------------------------------------------
+    // 3. Prefabs (Nested + Per-Instance Overrides)
+    // ------------------------------------------------------------------------
+    mut ecs: SpEcsWorld = sp_ecs_create(32);
+    mut preg: SpPrefabRegistry = sp_prefab_reg_create(8);
+
+    let p_child: *SpPrefabDef = sp_prefab_define(&preg, 1, 20, 1);
+    unsafe { (*p_child).has_sprite = true; (*p_child).tex_id = 2; }
+    let p_root: *SpPrefabDef = sp_prefab_define(&preg, 0, 10, 0);
+    unsafe { (*p_root).has_sprite = true; (*p_root).tex_id = 1; (*p_root).has_rigidbody = true; }
+    sp_prefab_add_child(&preg, 0, 1, 12.0 as f32, -8.0 as f32);
+
+    mut ov: SpPrefabOverride = sp_prefab_override_none();
+    ov.override_pos = true; ov.x = 50.0 as f32; ov.y = 60.0 as f32;
+    let inst: SpEntityId = sp_prefab_instantiate(&preg, ecs, 0, &ov);
+    assert_true(sp_ecs_is_alive(ecs, inst), "FAIL: prefab instantiate", fails);
+    let ch: SpEntityId = sp_obj_get_first_child(ecs.objects, inst);
+    assert_true(sp_ecs_is_alive(ecs, ch), "FAIL: nested prefab child missing", fails);
+    let trp: *SpTransformComp = sp_ecs_get_transform(ecs, inst);
+    unsafe {
+        assert_true(sp_approx_eq((*trp).local_x, 50.0 as f32, 0.01 as f32), "FAIL: prefab pos override", fails);
+    }
+
+    sp_prefab_reg_destroy(preg);
+    sp_ecs_destroy(ecs);
+
+    // ------------------------------------------------------------------------
+    // 4. AI (FSM, Behavior Tree, Utility, Steering) & A* Navigation
+    // ------------------------------------------------------------------------
+    mut fsm: SpAiFsm = sp_ai_fsm_create(0);
+    sp_ai_fsm_set(fsm, 2);
+    sp_ai_fsm_tick(fsm, 0.5 as f32);
+    assert_true(fsm.state == 2 && fsm.prev_state == 0, "FAIL: AI FSM", fails);
+
+    mut bt: SpBehaviorTree = sp_bt_create(8);
+    let sel: i32 = sp_bt_add_node(&bt, sp_bt_node_selector(), 0);
+    let l1: i32 = sp_bt_add_node(&bt, sp_bt_node_leaf(), 1);
+    let l2: i32 = sp_bt_add_node(&bt, sp_bt_node_leaf(), 2);
+    sp_bt_add_child(&bt, sel, l1);
+    sp_bt_add_child(&bt, sel, l2);
+
+    mut ev_bt = new TestBtLeaf();
+    ev_bt.allow_leaf1 = false;
+    assert_true(sp_bt_tick(&bt, sel, ev_bt) == sp_bt_success(), "FAIL: BT selector fallback", fails);
+    sp_bt_destroy(bt);
+
+    mut st_pos = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+    mut st_tgt = SpVec2 { x: 100.0 as f32, y: 0.0 as f32 };
+    mut st_zero = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+    mut des_v = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+    mut st_v = SpVec2 { x: 0.0 as f32, y: 0.0 as f32 };
+    sp_steer_seek_ptr(&st_pos, &st_tgt, 50.0 as f32, &des_v);
+    sp_steer_force_ptr(&des_v, &st_zero, &st_v);
+    assert_true(sp_approx_eq(st_v.x, 50.0 as f32, 0.01 as f32), "FAIL: steering seek", fails);
+
+    mut nav: SpNavGrid = sp_nav_grid_create(8, 8, 16.0 as f32);
+    // Wall blocking direct row 0..3 at col 3
+    sp_nav_set_cost(&nav, 3, 0, 0);
+    sp_nav_set_cost(&nav, 3, 1, 0);
+    sp_nav_set_cost(&nav, 3, 2, 0);
+    sp_nav_set_cost(&nav, 3, 3, 0);
+    mut npath: SpNavPath = sp_nav_path_create(64);
+    mut nq = SpNavQuery { sc: 1, sr: 1, gc: 5, gr: 1 };
+    assert_true(sp_nav_find_path(&nav, &nq, &npath), "FAIL: A* pathfind failed", fails);
+    let raw_cnt: i32 = npath.count;
+    sp_nav_smooth_path(&nav, &npath);
+    assert_true(npath.count >= 2 && npath.count <= raw_cnt, "FAIL: nav path smooth", fails);
+    sp_nav_path_destroy(npath);
+    sp_nav_grid_destroy(nav);
+
+    // ------------------------------------------------------------------------
+    // 5. Versioned Save System (v1 -> v2 migration + atomic write)
+    // ------------------------------------------------------------------------
+    let save_path: string = "bin/tests/tmp_slot1.spsv";
+    let tmp_path: string = "bin/tests/tmp_slot1.spsv.tmp";
+    mut sdoc: SpSaveDoc = sp_save_doc_create(16);
+    sdoc.version = 1; // Simulate v1 save
+    sp_save_set_i32(&sdoc, "score", 4200);
+    sp_save_set_f32(&sdoc, "px", 123.5 as f32);
+    assert_true(sp_save_write_atomic(&sdoc, save_path, tmp_path), "FAIL: atomic save write", fails);
+    sp_save_doc_destroy(sdoc);
+
+    mut sdoc2: SpSaveDoc = sp_save_doc_create(16);
+    assert_true(sp_save_load(&sdoc2, save_path), "FAIL: save load", fails);
+    assert_true(sdoc2.version == 2 && sdoc2.migrated_from == 1, "FAIL: save v1->v2 migration", fails);
+    assert_true(sp_save_get_i32(&sdoc2, "score", 0) == 4200, "FAIL: save i32 load", fails);
+    assert_true(sp_save_get_i32(&sdoc2, "difficulty", 0) == 1, "FAIL: migrated default field", fails);
+    assert_true(sp_approx_eq(sp_save_get_f32(&sdoc2, "px", 0.0 as f32), 123.5 as f32, 0.01 as f32), "FAIL: save f32 load", fails);
+    sp_save_doc_destroy(sdoc2);
+    sph_file_delete(save_path);
+
+    if (sph_alloc_count() != sph_free_count() || sph_current_bytes() != (0 as i64)) {
+        println("FAIL: memory leak detected in test_gameplay!");
+        sph_mem_dump_leaks();
+        return 1;
+    }
+    if (fail_cnt > 0) {
+        return 1;
+    }
+    println("PASS: test_gameplay (particles, tilemap, prefabs, AI/A*, versioned save, zero leaks)");
+    return 0;
+}
